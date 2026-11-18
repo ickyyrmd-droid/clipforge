@@ -1,0 +1,560 @@
+"""ClipForge Autopilot: URL or video file -> finished, organized, quality-checked vertical clips.
+
+Drives the running ClipForge Studio through its local REST API (the same one the UI uses), so
+everything also shows up in the app at http://localhost:3000.
+
+    python scripts/autoclip.py run <url-or-file> [options]      analyze + export in one go
+    python scripts/autoclip.py analyze <url-or-file> [options]  stop after clip detection (for review)
+    python scripts/autoclip.py export <project-id> [--edits edits.json]
+    python scripts/autoclip.py status <project-id>
+
+Output (default %USERPROFILE%/Videos/Clipped Videos):
+    <Video Title>/clip_001.mp4 ...  thumbnails/  metadata/  clip_report.txt
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures as cf
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+API = "http://127.0.0.1:8000/api"
+STATE_DIR = ROOT / "data" / "autoclip"
+DEFAULT_OUT = Path(os.environ.get("USERPROFILE", str(Path.home()))) / "Videos" / "Clipped Videos"
+NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+FINAL = {"completed", "failed", "cancelled"}
+
+GAMING_RX = re.compile(
+    r"\b(gta|grand theft|gameplay|gaming|minecraft|valorant|fortnite|pubg|bgmi|free ?fire|warzone|call of duty|"
+    r"\bcod\b|apex|roblox|cs2|csgo|counter[- ]strike|league of legends|dota|overwatch|rdr2|red dead|elden ring|"
+    r"speedrun|let'?s play|walkthrough|playthrough|rp server|gta ?rp|\bps5\b|xbox|nintendo|steam)\b", re.I)
+PODCAST_RX = re.compile(r"\b(podcast|episode|ep\.? ?\d+|interview|conversation with|ft\.|feat\.|talk show)\b", re.I)
+
+for s in (sys.stdout, sys.stderr):
+    try:
+        s.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def log(msg: str) -> None:
+    print(time.strftime("%H:%M:%S"), msg, flush=True)
+
+
+# ------------------------------------------------------------------------------------ HTTP
+def api(method: str, path: str, body: dict | None = None, timeout: float = 600, ok=(200,)) -> tuple[int, object]:
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(API + path, data=data, method=method,
+                                 headers={"Content-Type": "application/json"} if data else {})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read() or b"null")
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            payload = raw.decode(errors="replace")
+        if e.code in ok:
+            return e.code, payload
+        detail = payload.get("detail") if isinstance(payload, dict) else payload
+        raise RuntimeError(f"{method} {path} -> HTTP {e.code}: {detail}") from None
+
+
+def ensure_backend() -> None:
+    try:
+        api("GET", "/health", timeout=3)
+        return
+    except Exception:  # noqa: BLE001
+        pass
+    log("ClipForge backend not running - starting it")
+    subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                    str(ROOT / "scripts" / "start.ps1"), "-NoBrowser"], cwd=ROOT, timeout=900)
+    for _ in range(60):
+        try:
+            api("GET", "/health", timeout=3)
+            return
+        except Exception:  # noqa: BLE001
+            time.sleep(2)
+    raise SystemExit("Could not start the ClipForge backend (see the 'ClipForge API' window).")
+
+
+# ---------------------------------------------------------------------------------- helpers
+def hms(t: float) -> str:
+    t = max(0.0, float(t))
+    h, rem = divmod(int(t), 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:d}:{m:02d}:{s:02d}" if h else f"{m:d}:{s:02d}"
+
+
+def safe_folder_name(title: str) -> str:
+    s = re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", title)
+    s = "".join(ch for ch in s if ch.isprintable() and (ord(ch) < 0x2000 or ch.isalnum()))  # drop emoji
+    s = re.sub(r"#\S+", "", s)  # hashtags in titles make ugly folder names
+    s = re.sub(r"\s+", " ", s).strip(" .-|")
+    if len(s) > 80:
+        s = s[:81].rsplit(" ", 1)[0]  # cut on a word boundary
+    return s.rstrip(" .,-|") or "Video"
+
+
+def target_count(minutes: float) -> int:
+    """Clip-count targets: 3-5 min -> 3-8, 10-20 -> 8-15, 30-60 -> 15-25, 1-3 h -> 20-40, longer -> more."""
+    pts = [(0, 2), (3, 4), (5, 6), (10, 9), (20, 13), (30, 16), (60, 24), (120, 32), (180, 40), (360, 55), (600, 70)]
+    for (m0, c0), (m1, c1) in zip(pts, pts[1:]):
+        if minutes <= m1:
+            return max(1, round(c0 + (c1 - c0) * (minutes - m0) / (m1 - m0)))
+    return 70
+
+
+def choose_settings(meta: dict, args) -> dict:
+    blob = " ".join([meta.get("title") or "", " ".join(meta.get("tags") or []), " ".join(meta.get("categories") or [])])
+    gaming = args.gaming if args.gaming is not None else bool(
+        GAMING_RX.search(blob) or "Gaming" in (meta.get("categories") or []))
+    minutes = (meta.get("duration") or 0) / 60
+    if args.style:
+        style = args.style
+    elif gaming:
+        style = "gaming"
+    elif PODCAST_RX.search(blob) or "Podcasts" in (meta.get("categories") or []):
+        style = "podcast"
+    else:
+        style = "general"
+    target = {"gaming": 30, "podcast": 45, "interview": 45, "storytelling": 50}.get(style, 35)
+    max_h = args.max_height or (1440 if (not gaming and minutes <= 45) else 1080)
+    return {"style": style, "gaming_mode": gaming, "min_duration": 15, "max_duration": 90,
+            "target_duration": target, "clip_count": args.count or target_count(minutes),
+            "language": args.language or "auto", "max_height": max_h, "density": "normal"}
+
+
+def state_path(pid: str) -> Path:
+    return STATE_DIR / pid / "state.json"
+
+
+def load_state(pid: str) -> dict:
+    p = state_path(pid)
+    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {"project_id": pid}
+
+
+def save_state(st: dict) -> None:
+    p = state_path(st["project_id"])
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(st, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def wait_job(job_id: str, label: str, every: float = 15) -> dict:
+    last = 0.0
+    last_op = None
+    while True:
+        _, j = api("GET", f"/jobs/{job_id}")
+        if j["status"] in FINAL:
+            return j
+        op = j.get("operation")
+        if time.time() - last > every or op != last_op and time.time() - last > 4:
+            eta = f", eta {hms(j['eta'])}" if j.get("eta") else ""
+            log(f"{label}: {j['status']} {j.get('progress', 0) * 100:.0f}% - {op}{eta}")
+            last, last_op = time.time(), op
+        time.sleep(2)
+
+
+# --------------------------------------------------------------------------------- analyze
+def analyze(args) -> str:
+    ensure_backend()
+    t0 = time.time()
+    src = args.source.strip().strip('"')
+    is_file = Path(src).is_file()
+    if is_file:
+        _, info = api("POST", "/sources/probe-path", {"path": src})
+        meta = {"title": info["name"], "duration": info["duration"]}
+        source = {"type": "path", "path": info["path"], "copy": False}
+        source_type = "local"
+        log(f"Local file: {info['name']} ({hms(info['duration'])}, {info['width']}x{info['height']})")
+    else:
+        log("Reading video information")
+        _, meta = api("POST", "/sources/inspect", {"url": src}, timeout=180)
+        source = {"type": "url", "url": meta["url"], "meta": meta}
+        source_type = "livestream" if meta.get("was_live") else "youtube"
+        log(f"Video: {meta['title']} | {meta.get('uploader')} | {hms(meta.get('duration') or 0)} | "
+            f"best {meta.get('max_height')}p")
+    settings = choose_settings(meta, args)
+    log(f"Settings: style={settings['style']} gaming={settings['gaming_mode']} clips~{settings['clip_count']} "
+        f"length {settings['min_duration']:.0f}-{settings['max_duration']:.0f}s (target {settings['target_duration']}s) "
+        f"download<= {settings['max_height']}p")
+    _, proj = api("POST", "/projects", {"source": source, "source_type": source_type, "settings": settings,
+                                        "name": meta.get("title"), "skip_previews": True})
+    pid = proj["id"]
+    st = {"project_id": pid, "source": src, "title": meta.get("title"), "started_at": t0, "settings": settings,
+          "out_root": str(Path(args.out) if args.out else DEFAULT_OUT)}
+    save_state(st)
+    log(f"Project {pid} created - open http://localhost:3000 to watch it live")
+    job = proj["job"]
+    j = wait_job(job["id"], "Analysis")
+    if j["status"] != "completed":
+        err = (j.get("error") or "").split("\n\n")[0]
+        log(f"Analysis {j['status']}: {err}")
+        log("Log tail:\n  " + "\n  ".join((j.get("log") or "").strip().splitlines()[-12:]))
+        raise SystemExit(2)
+    _, p = api("GET", f"/projects/{pid}")
+    st["analyze_seconds"] = round(time.time() - t0, 1)
+    st["title"] = p["name"]
+    save_state(st)
+    an = p.get("analysis") or {}
+    log(f"Analysis done in {hms(st['analyze_seconds'])}: {len(p['clips'])} clips | transcript {an.get('words')} words "
+        f"({an.get('whisper_model')} on {an.get('whisper_device')}) | timings {an.get('timings')}")
+    write_candidates(p)
+    return pid
+
+
+def write_candidates(p: dict) -> Path:
+    rows = []
+    for c in sorted(p["clips"], key=lambda c: -c["score"]):
+        if c["status"] == "rejected":
+            continue
+        soc = c.get("social") or {}
+        rows.append({"id": c["id"], "start": c["start"], "end": c["end"], "duration": c["duration"],
+                     "at": f"{hms(c['start'])}-{hms(c['end'])}", "score": c["score"], "tags": c["tags"],
+                     "title": c["title"], "hook": soc.get("hook"), "description": soc.get("description"),
+                     "hashtags": soc.get("hashtags"), "reason": c["reason"], "transcript": c["transcript"]})
+    out = STATE_DIR / p["id"] / "candidates.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps({"project": p["name"], "duration": p.get("duration"), "clips": rows}, indent=1,
+                              ensure_ascii=False), encoding="utf-8")
+    log(f"Candidates for review: {out}")
+    return out
+
+
+# ----------------------------------------------------------------------------------- QC
+def ffprobe(path: Path) -> dict:
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                        "stream=codec_type,codec_name,width,height,r_frame_rate,duration:format=duration",
+                        "-of", "json", str(path)], capture_output=True, text=True, creationflags=NO_WINDOW, timeout=60)
+    return json.loads(r.stdout or "{}")
+
+
+def qc_clip(path: Path, expected: float, sheet: Path) -> dict:
+    """Decode the whole file once: corruption, black frames, silence, A/V lengths, framing."""
+    issues, warnings = [], []
+    if not path.exists() or path.stat().st_size < 50_000:
+        return {"ok": False, "issues": ["file missing or too small"], "warnings": []}
+    info = ffprobe(path)
+    vs = [s for s in info.get("streams", []) if s.get("codec_type") == "video"]
+    aus = [s for s in info.get("streams", []) if s.get("codec_type") == "audio"]
+    if not vs:
+        return {"ok": False, "issues": ["no video stream"], "warnings": []}
+    v = vs[0]
+    if v.get("codec_name") != "h264":
+        issues.append(f"video codec {v.get('codec_name')}")
+    if (v.get("width"), v.get("height")) != (1080, 1920):
+        issues.append(f"resolution {v.get('width')}x{v.get('height')} (expected 1080x1920)")
+    if not aus:
+        issues.append("no audio stream")
+    elif aus[0].get("codec_name") != "aac":
+        issues.append(f"audio codec {aus[0].get('codec_name')}")
+    fdur = float((info.get("format") or {}).get("duration") or 0)
+    vdur = float(v.get("duration") or fdur)
+    adur = float(aus[0].get("duration") or 0) if aus else 0
+    if abs(fdur - expected) > 1.0:
+        issues.append(f"duration {fdur:.1f}s vs expected {expected:.1f}s")
+    if aus and abs(vdur - adur) > 0.25:
+        issues.append(f"audio/video length mismatch ({vdur:.2f}s vs {adur:.2f}s)")
+    num, den = (v.get("r_frame_rate") or "0/1").split("/")
+    fps = float(num) / float(den or 1)
+    r = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-v", "info", "-i", str(path),
+                        "-vf", "blackdetect=d=0.3:pic_th=0.97:pix_th=0.08", "-af", "silencedetect=n=-50dB:d=3",
+                        "-f", "null", "-"], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       creationflags=NO_WINDOW, timeout=600)
+    err = r.stderr
+    decode_errors = [ln for ln in err.splitlines() if re.search(r"error|corrupt|invalid data|non-existing", ln, re.I)
+                     and "blackdetect" not in ln and "silencedetect" not in ln]
+    if r.returncode != 0 or decode_errors:
+        issues.append(f"decode errors: {(decode_errors or [err[-200:]])[0][:150]}")
+    black = [(float(a), float(b)) for a, b in re.findall(r"black_start:([\d.]+) black_end:([\d.]+)", err)]
+    black_total = sum(b - a for a, b in black)
+    if black_total > 0.2 * max(fdur, 1):
+        issues.append(f"{black_total:.1f}s of black frames")
+    elif black:
+        warnings.append(f"black frames {', '.join(f'{a:.1f}-{b:.1f}s' for a, b in black[:3])}")
+    sil = re.findall(r"silence_duration: ([\d.]+)", err)
+    sil_total = sum(float(x) for x in sil)
+    if sil_total > 0.5 * max(fdur, 1):
+        issues.append(f"{sil_total:.0f}s of silence")
+    elif sil_total > 0:
+        warnings.append(f"{sil_total:.0f}s silent in total")
+    # 4-frame contact sheet (framing / captions check)
+    sheet.parent.mkdir(parents=True, exist_ok=True)
+    n = 4
+    subprocess.run(["ffmpeg", "-hide_banner", "-v", "error", "-y", "-i", str(path), "-vf",
+                    f"fps={n / max(fdur, 1):.5f},scale=270:-2,tile={n}x1", "-frames:v", "1", "-q:v", "4",
+                    str(sheet)], capture_output=True, creationflags=NO_WINDOW, timeout=180)
+    return {"ok": not issues, "issues": issues, "warnings": warnings, "duration": round(fdur, 2),
+            "fps": round(fps, 2), "width": v.get("width"), "height": v.get("height"),
+            "size_mb": round(path.stat().st_size / 1e6, 1)}
+
+
+def link_or_copy(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        dst.unlink()
+    try:
+        os.link(src, dst)  # hard link: no extra disk space
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def make_thumb(path: Path, t: float, out: Path) -> None:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["ffmpeg", "-hide_banner", "-v", "error", "-y", "-ss", f"{t:.2f}", "-i", str(path),
+                    "-frames:v", "1", "-q:v", "2", str(out)], capture_output=True, creationflags=NO_WINDOW, timeout=60)
+
+
+def norm_tags(h) -> list[str]:
+    if isinstance(h, str):
+        h = h.split()
+    return [t if t.startswith("#") else f"#{t}" for t in (h or []) if t]
+
+
+# ---------------------------------------------------------------------------------- export
+def apply_edits(pid: str, edits_path: str | None) -> None:
+    if not edits_path:
+        return
+    edits = json.loads(Path(edits_path).read_text(encoding="utf-8"))
+    items = edits.get("clips", edits) if isinstance(edits, dict) else edits
+    if isinstance(items, dict):
+        items = [{"id": k, **v} for k, v in items.items()]
+    n = 0
+    for e in items:
+        cid = e.pop("id")
+        body: dict = {}
+        if e.get("reject"):
+            body["status"] = "rejected"
+        for k in ("title", "start", "end"):
+            if k in e:
+                body[k] = e[k]
+        soc = {k: e[k] for k in ("hook", "description", "hashtags", "shorts_title", "caption") if k in e}
+        if "title" in e and "shorts_title" not in soc:
+            soc["shorts_title"] = (e["title"] + " #shorts")[:100]
+        if soc:
+            body["social"] = soc
+        if "category" in e:
+            body.setdefault("social", {})["category"] = e["category"]
+        if body:
+            api("PATCH", f"/clips/{cid}", body)
+            n += 1
+    log(f"Applied review edits to {n} clips")
+
+
+def export(pid: str, args) -> dict:
+    ensure_backend()
+    st = load_state(pid)
+    st.setdefault("started_at", time.time())
+    t_export = time.time()
+    apply_edits(pid, getattr(args, "edits", None))
+    _, p = api("GET", f"/projects/{pid}")
+    if p["status"] not in ("ready",):
+        raise SystemExit(f"Project is '{p['status']}', not ready for export.")
+    clips = [c for c in p["clips"] if c["status"] != "rejected"]
+    clips.sort(key=lambda c: -c["score"])
+    # safety net against duplicates (the engine already avoids overlaps and repeated ideas)
+    kept: list[dict] = []
+    for c in clips:
+        dup = any(min(c["end"], k["end"]) - max(c["start"], k["start"]) > 0.5 * min(c["duration"], k["duration"])
+                  for k in kept)
+        if not dup:
+            kept.append(c)
+    clips = kept
+    if not clips:
+        raise SystemExit("No clips to export.")
+
+    out_root = Path(getattr(args, "out", None) or st.get("out_root") or DEFAULT_OUT)
+    folder = Path(st["out_dir"]) if st.get("out_dir") else out_root / safe_folder_name(p["name"])
+    if not st.get("out_dir") and folder.exists() and any(folder.glob("clip_*.mp4")):
+        k = 2
+        while (out_root / f"{folder.name} ({k})").exists():
+            k += 1
+        folder = out_root / f"{folder.name} ({k})"
+    st["out_dir"] = str(folder)
+    save_state(st)
+    for sub in ("thumbnails", "metadata"):
+        (folder / sub).mkdir(parents=True, exist_ok=True)
+    for old in folder.glob("clip_*.mp4"):  # re-export of the same project replaces the previous set
+        old.unlink()
+    log(f"Exporting {len(clips)} clips (1080x1920 H.264/AAC, NVENC, 3 parallel) -> {folder}")
+
+    opts = {"resolution": "1080", "aspect": "9:16", "quality": args.quality, "encoder": "auto",
+            "burn_subtitles": True, "normalize_audio": True}
+    jobs_by_id: dict[str, tuple[int, dict]] = {}
+    for i, c in enumerate(clips, 1):
+        _, j = api("POST", f"/clips/{c['id']}/export",
+                   {"options": {**opts, "filename": f"clip_{i:03d}"}, "keep_both": True})
+        jobs_by_id[j["id"]] = (i, c)
+
+    results: dict[int, dict] = {}
+    pool = cf.ThreadPoolExecutor(max_workers=3)
+    pending_qc: dict[cf.Future, tuple[int, dict, dict]] = {}
+    retried: set[str] = set()
+    waiting = dict(jobs_by_id)
+    last_log = 0.0
+    while waiting or pending_qc:
+        for jid in list(waiting):
+            _, j = api("GET", f"/jobs/{jid}")
+            if j["status"] not in FINAL:
+                continue
+            i, c = waiting.pop(jid)
+            if j["status"] == "completed":
+                path = Path(j["result"]["path"])
+                fut = pool.submit(qc_clip, path, c["duration"], folder / "metadata" / "contact_sheets" / f"clip_{i:03d}.jpg")
+                pending_qc[fut] = (i, c, j)
+            elif c["id"] not in retried:
+                retried.add(c["id"])
+                log(f"clip_{i:03d} export {j['status']}: {(j.get('error') or '').splitlines()[0][:160]} - retrying on CPU")
+                _, j2 = api("POST", f"/clips/{c['id']}/export",
+                            {"options": {**opts, "encoder": "libx264", "filename": f"clip_{i:03d}"}, "keep_both": True})
+                waiting[j2["id"]] = (i, c)
+            else:
+                results[i] = {"clip": c, "qc": {"ok": False, "issues": [f"export {j['status']}"], "warnings": []}}
+        for fut in [f for f in pending_qc if f.done()]:
+            i, c, j = pending_qc.pop(fut)
+            qc = fut.result()
+            src = Path(j["result"]["path"])
+            if not qc["ok"] and c["id"] not in retried:
+                retried.add(c["id"])
+                log(f"clip_{i:03d} failed QC ({'; '.join(qc['issues'])}) - re-exporting on CPU")
+                _, j2 = api("POST", f"/clips/{c['id']}/export",
+                            {"options": {**opts, "encoder": "libx264", "filename": f"clip_{i:03d}"}, "keep_both": True})
+                waiting[j2["id"]] = (i, c)
+                continue
+            results[i] = {"clip": c, "qc": qc, "export_path": str(src)}
+            if qc["ok"]:
+                link_or_copy(src, folder / f"clip_{i:03d}.mp4")
+                peak_rel = min(max(1.0, qc["duration"] * 0.3), qc["duration"] - 0.5)
+                make_thumb(src, peak_rel, folder / "thumbnails" / f"clip_{i:03d}.jpg")
+                log(f"clip_{i:03d} ready ({qc['duration']:.0f}s, {qc['size_mb']} MB) - {c['title'][:70]}")
+            else:
+                log(f"clip_{i:03d} REJECTED by QC: {'; '.join(qc['issues'])}")
+        if time.time() - last_log > 20 and waiting:
+            log(f"... {len(results)}/{len(clips)} done, {len(waiting)} rendering/queued")
+            last_log = time.time()
+        time.sleep(1.0)
+    pool.shutdown()
+
+    st["export_seconds"] = round(time.time() - t_export, 1)
+    st["total_seconds"] = round(time.time() - st["started_at"], 1)
+    save_state(st)
+    return write_outputs(p, folder, results, st)
+
+
+def write_outputs(p: dict, folder: Path, results: dict[int, dict], st: dict) -> dict:
+    good = {i: r for i, r in sorted(results.items()) if r["qc"]["ok"]}
+    bad = {i: r for i, r in sorted(results.items()) if not r["qc"]["ok"]}
+    # renumber nothing: clip numbers stay tied to rank so metadata and files always match
+    all_meta = []
+    for i, r in good.items():
+        c, qc = r["clip"], r["qc"]
+        soc = c.get("social") or {}
+        tags = norm_tags(soc.get("hashtags"))
+        category = soc.get("category") or (c["tags"][0] if c.get("tags") else "highlight")
+        m = {"file": f"clip_{i:03d}.mp4", "rank": i, "title": c["title"], "hook": soc.get("hook"),
+             "description": soc.get("description"), "hashtags": tags,
+             "shorts_title": soc.get("shorts_title") or (c["title"] + " #shorts")[:100],
+             "category": category, "moment_tags": c.get("tags"),
+             "source_start": hms(c["start"]), "source_end": hms(c["end"]),
+             "source_start_seconds": c["start"], "source_end_seconds": c["end"],
+             "duration_seconds": qc["duration"], "resolution": f"{qc['width']}x{qc['height']}", "fps": qc["fps"],
+             "size_mb": qc["size_mb"], "ranking_score": c["score"], "why_selected": c["reason"],
+             "qc_warnings": qc["warnings"], "transcript": c["transcript"],
+             "source_url": st.get("source") if not Path(str(st.get("source", ""))).is_file() else None}
+        all_meta.append(m)
+        (folder / "metadata" / f"clip_{i:03d}.json").write_text(json.dumps(m, indent=2, ensure_ascii=False),
+                                                                encoding="utf-8")
+        post = (f"TITLE: {m['title']}\nSHORTS TITLE: {m['shorts_title']}\nHOOK: {m['hook']}\n\n"
+                f"DESCRIPTION:\n{m['description']}\n\n{' '.join(tags)}\n")
+        (folder / "metadata" / f"clip_{i:03d}_post.txt").write_text(post, encoding="utf-8")
+    (folder / "metadata" / "all_clips.json").write_text(json.dumps(all_meta, indent=2, ensure_ascii=False),
+                                                        encoding="utf-8")
+    an = p.get("analysis") or {}
+    lines = [f"CLIP REPORT - {p['name']}", "=" * 78,
+             f"Source:            {st.get('source')}",
+             f"Source duration:   {hms(p.get('duration') or 0)}",
+             f"Source video:      {p.get('width')}x{p.get('height')} @ {p.get('fps') or 0:.0f} fps",
+             f"Content style:     {(p.get('settings') or {}).get('style')}"
+             f"{' (Gaming Mode)' if (p.get('settings') or {}).get('gaming_mode') else ''}",
+             f"Transcription:     {an.get('whisper_model')} on {an.get('whisper_device')} ({an.get('language')})",
+             f"Clips generated:   {len(good)}" + (f"  ({len(bad)} rejected by quality control)" if bad else ""),
+             f"Processing time:   {hms(st.get('total_seconds') or 0)} total "
+             f"(analysis {hms(st.get('analyze_seconds') or 0)}, export+QC {hms(st.get('export_seconds') or 0)})",
+             f"Generated:         {time.strftime('%Y-%m-%d %H:%M')}", ""]
+    for m in all_meta:
+        lines += [f"{m['file']}  [{m['source_start']} - {m['source_end']}]  {m['duration_seconds']:.0f}s  "
+                  f"category: {m['category']}",
+                  f"    Title:    {m['title']}",
+                  f"    Hook:     {m['hook']}",
+                  f"    Hashtags: {' '.join(m['hashtags'])}", ""]
+    for i, r in bad.items():
+        lines.append(f"clip_{i:03d}  NOT DELIVERED - failed QC: {'; '.join(r['qc']['issues'])}")
+    lines += ["", "Ranking scores are an internal ordering signal, not a prediction of views."]
+    (folder / "clip_report.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    summary = {"project_id": p["id"], "title": p["name"], "folder": str(folder), "clips": len(good),
+               "failed": len(bad), "source_duration": hms(p.get("duration") or 0),
+               "total_seconds": st.get("total_seconds"), "analyze_seconds": st.get("analyze_seconds"),
+               "export_seconds": st.get("export_seconds"),
+               "list": [{"file": m["file"], "title": m["title"], "duration": m["duration_seconds"],
+                         "at": f"{m['source_start']}-{m['source_end']}", "category": m["category"],
+                         "warnings": m["qc_warnings"]} for m in all_meta]}
+    (STATE_DIR / p["id"] / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False),
+                                                      encoding="utf-8")
+    log(f"DONE: {len(good)} clips in {folder} | total {hms(st.get('total_seconds') or 0)}")
+    print("SUMMARY_JSON " + json.dumps(summary, ensure_ascii=False), flush=True)
+    return summary
+
+
+# ------------------------------------------------------------------------------------ main
+def main() -> None:
+    ap = argparse.ArgumentParser(description="ClipForge Autopilot")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("run", "analyze"):
+        sp = sub.add_parser(name)
+        sp.add_argument("source", help="YouTube/VOD URL or a local video file path")
+        g = sp.add_mutually_exclusive_group()
+        g.add_argument("--gaming", dest="gaming", action="store_true", default=None)
+        g.add_argument("--no-gaming", dest="gaming", action="store_false")
+        sp.add_argument("--style", choices=["general", "podcast", "interview", "educational", "reaction", "business",
+                                            "motivation", "storytelling", "gaming"])
+        sp.add_argument("--count", type=int, help="override the automatic clip-count target")
+        sp.add_argument("--language", help="force a language code, e.g. en, hi")
+        sp.add_argument("--max-height", type=int, choices=[720, 1080, 1440, 2160])
+        sp.add_argument("--out", help=f"output root (default {DEFAULT_OUT})")
+        sp.add_argument("--quality", default="high", choices=["high", "balanced", "small"])
+        sp.add_argument("--edits")
+    sp = sub.add_parser("export")
+    sp.add_argument("project_id")
+    sp.add_argument("--edits", help="JSON review edits: [{id, title?, hook?, description?, hashtags?, reject?}]")
+    sp.add_argument("--out")
+    sp.add_argument("--quality", default="high", choices=["high", "balanced", "small"])
+    sp = sub.add_parser("status")
+    sp.add_argument("project_id")
+    args = ap.parse_args()
+
+    if args.cmd == "analyze":
+        analyze(args)
+    elif args.cmd == "run":
+        pid = analyze(args)
+        export(pid, args)
+    elif args.cmd == "export":
+        export(args.project_id, args)
+    elif args.cmd == "status":
+        ensure_backend()
+        _, p = api("GET", f"/projects/{args.project_id}")
+        print(json.dumps({"name": p["name"], "status": p["status"], "clips": len(p["clips"]),
+                          "job": p.get("job"), "state": load_state(args.project_id)}, indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
