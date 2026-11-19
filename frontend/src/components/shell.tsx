@@ -2,7 +2,7 @@
 import clsx from "clsx";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { LayoutDashboard, PlusCircle, FolderOpen, Film, ListChecks, Settings, Cpu } from "lucide-react";
+import { LayoutDashboard, PlusCircle, FolderOpen, Film, ListChecks, Settings, Cpu, Sparkles } from "lucide-react";
 import type { ReactNode } from "react";
 import { useApi } from "@/lib/hooks";
 import type { Job } from "@/lib/api";
@@ -10,6 +10,7 @@ import { FeedbackProvider } from "./feedback";
 
 const NAV = [
   { href: "/", label: "Dashboard", icon: LayoutDashboard },
+  { href: "/autopilot", label: "Autopilot", icon: Sparkles },
   { href: "/new", label: "New Project", icon: PlusCircle },
   { href: "/projects", label: "My Projects", icon: FolderOpen },
   { href: "/library", label: "Clip Library", icon: Film },

@@ -5,8 +5,8 @@ import json
 import subprocess
 import threading
 from collections import deque
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 from .. import hardware
 from ..jobs import Cancelled, JobContext
@@ -146,6 +146,42 @@ def extract_audio(src: str | Path, dst: str | Path, ctx: JobContext | None, dura
     run_ffmpeg(["-i", str(src), "-vn", "-sn", "-dn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
                 "-rf64", "auto", str(tmp)], ctx, duration, on_progress)
     tmp.replace(dst)
+
+
+def detect_active_area(src: str | Path, t0: float, t1: float, width: int, height: int,
+                       samples: int = 6) -> list[int] | None:
+    """Letterbox/pillarbox detection for one time window (bars often appear only in some scenes):
+    per side, only trim what at least 2/3 of the sampled frames agree is border, so neither a dark
+    frame nor a single odd frame changes the result. Returns [x, y, w, h] or None."""
+    import re
+    found: list[tuple[int, int, int, int]] = []
+    for k in range(samples):
+        t = t0 + (t1 - t0) * (k + 0.5) / samples
+        r = subprocess.run([ffmpeg(), "-hide_banner", "-nostats", "-ss", f"{t:.2f}", "-i", str(src), "-frames:v", "3",
+                            "-vf", "cropdetect=limit=24:round=2:reset=0:skip=0", "-f", "null", "-"],
+                           capture_output=True, text=True, errors="replace", creationflags=NO_WINDOW, timeout=60)
+        m = re.findall(r"x1:(\d+) x2:(\d+) y1:(\d+) y2:(\d+)", r.stderr)
+        if not m:
+            continue
+        a, b, c, d = map(int, m[-1])
+        if b <= a or d <= c:
+            continue  # fully black frame
+        found.append((a, b, c, d))
+    if len(found) < max(2, samples // 2):
+        return None
+    lo = len(found) // 3  # conservative order statistic: the less aggressive third wins
+    x0 = sorted(f[0] for f in found)[lo]
+    x1 = sorted((f[1] for f in found), reverse=True)[lo]
+    y0 = sorted(f[2] for f in found)[lo]
+    y1 = sorted((f[3] for f in found), reverse=True)[lo]
+    x0, y0 = x0 + x0 % 2, y0 + y0 % 2
+    w, h = x1 - x0 + 1, y1 - y0 + 1
+    w, h = w - w % 2, h - h % 2
+    if w >= width - 2 and h >= height - 2:
+        return None  # nothing to trim
+    if max(x0, width - x0 - w) > 0.15 * width or max(y0, height - y0 - h) > 0.15 * height:
+        return None  # larger "bars" are more likely dark picture content than real letterboxing
+    return [x0, y0, w, h]
 
 
 def make_thumbnail(src: str | Path, dst: str | Path, t: float, width: int = 480) -> None:

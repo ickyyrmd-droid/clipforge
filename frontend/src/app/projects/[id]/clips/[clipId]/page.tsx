@@ -2,7 +2,7 @@
 import clsx from "clsx";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft, Play, Pause, SkipBack, Repeat, Volume2, VolumeX, ChevronLeft, ChevronRight, Check, X, Crop, Type,
   FileText, Share2, Download, Loader2, Lock, Unlock, ScanFace, Copy, RotateCcw, FolderOpen, Film, Clapperboard,
@@ -24,17 +24,16 @@ type Tab = "reframe" | "captions" | "transcript" | "details" | "export";
 
 // ------------------------------------------------------------------------------------------
 function TimeInput({ value, onCommit, className }: { value: number; onCommit: (v: number) => void; className?: string }) {
-  const [txt, setTxt] = useState(fmtTime(value, true));
+  // While focused the user edits a draft; otherwise the field always shows the current value.
+  const [txt, setTxt] = useState("");
   const [focus, setFocus] = useState(false);
-  useEffect(() => { if (!focus) setTxt(fmtTime(value, true)); }, [value, focus]);
   const commit = () => {
     const v = parseTime(txt);
     if (v != null) onCommit(v);
-    else setTxt(fmtTime(value, true));
   };
   return (
-    <input className={clsx("field num py-1 text-center", className)} value={txt}
-      onFocus={() => setFocus(true)} onBlur={() => { setFocus(false); commit(); }}
+    <input className={clsx("field num py-1 text-center", className)} value={focus ? txt : fmtTime(value, true)}
+      onFocus={() => { setTxt(fmtTime(value, true)); setFocus(true); }} onBlur={() => { setFocus(false); commit(); }}
       onChange={(e) => setTxt(e.target.value)} onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()} />
   );
 }
@@ -79,7 +78,8 @@ export default function Editor() {
   const [showSafe, setShowSafe] = useState(true);
   const [wordsVersion, setWordsVersion] = useState(0);
   const [track, setTrack] = useState<{ path: TrackPath; face_ratio: number; start: number } | null>(null);
-  const [trackState, setTrackState] = useState<"idle" | "loading" | "error">("idle");
+  // key of the last finished face-track request and whether it failed; loading is derived from it
+  const [trackDone, setTrackDone] = useState<{ key: string; error: boolean } | null>(null);
   const [saveState, setSaveState] = useState<"saved" | "saving" | "unsaved" | "error">("saved");
   const [tab, setTab] = useState<Tab>("reframe");
   const [time, setTime] = useState(0);
@@ -89,6 +89,7 @@ export default function Editor() {
   const [stageW, setStageW] = useState(360);
   const [videoReady, setVideoReady] = useState(false);
   const [videoErr, setVideoErr] = useState(false);
+  const [srcAspect, setSrcAspect] = useState(16 / 9);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -96,8 +97,12 @@ export default function Editor() {
   const stageBoxRef = useRef<HTMLDivElement>(null);
   const needsDraw = useRef(true);
   const lastSaved = useRef<string>("");
+  // Latest values for the requestAnimationFrame loop (updated after render, never during it).
   const st = useRef({ edit, track, range, loop });
-  st.current = { edit, track, range, loop };
+  useLayoutEffect(() => {
+    st.current = { edit, track, range, loop };
+    needsDraw.current = true;
+  }, [edit, track, range, loop]);
 
   // ---------------- load ----------------
   const load = useCallback(async () => {
@@ -113,7 +118,10 @@ export default function Editor() {
       setLoadErr((e as Error).message);
     }
   }, [clipId]);
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    const t = setTimeout(load, 0);
+    return () => clearTimeout(t);
+  }, [load]);
 
   // ---------------- autosave ----------------
   useEffect(() => {
@@ -154,14 +162,16 @@ export default function Editor() {
 
   // ---------------- face track ----------------
   const wantTrack = !!edit && edit.layout === "crop" && edit.reframe === "auto" && !edit.lock;
-  const trackKey = edit && range ? `${edit.aspect}|${clip?.start}|${clip?.end}` : "";
+  const trackKey = edit && range ? `${clipId}|${edit.aspect}|${clip?.start}|${clip?.end}` : "";
+  const trackState: "idle" | "loading" | "error" =
+    !wantTrack ? "idle" : trackDone?.key !== trackKey ? "loading" : trackDone.error ? "error" : "idle";
   useEffect(() => {
     if (!wantTrack || !clip || !edit) return;
     let off = false;
-    setTrackState("loading");
+    const key = trackKey;
     api.post<{ path: TrackPath; face_ratio: number }>(`/clips/${clipId}/track`, { edit: { aspect: edit.aspect } })
-      .then((r) => { if (!off) { setTrack({ ...r, start: clip.start }); setTrackState("idle"); needsDraw.current = true; } })
-      .catch(() => !off && setTrackState("error"));
+      .then((r) => { if (!off) { setTrack({ ...r, start: clip.start }); setTrackDone({ key, error: false }); } })
+      .catch(() => { if (!off) setTrackDone({ key, error: true }); });
     return () => { off = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [wantTrack, trackKey, clipId]);
@@ -256,7 +266,12 @@ export default function Editor() {
   // start at clip start once metadata is loaded
   const onMeta = () => {
     const v = videoRef.current;
-    if (v && range) { v.currentTime = range.start; setVideoReady(true); needsDraw.current = true; }
+    if (v && range) {
+      v.currentTime = range.start;
+      setVideoReady(true);
+      if (v.videoWidth) setSrcAspect(v.videoWidth / v.videoHeight);
+      needsDraw.current = true;
+    }
   };
 
   // ---------------- stage drag (reposition crop) ----------------
@@ -264,7 +279,8 @@ export default function Editor() {
   const onStageDown = (e: React.PointerEvent) => {
     if (!edit || edit.layout === "fit_blur") return;
     (e.target as HTMLElement).setPointerCapture(e.pointerId);
-    let ox = edit.offset_x, oy = edit.offset_y;
+    let ox = edit.offset_x;
+    const oy = edit.offset_y;
     if (edit.reframe === "auto" && track) {
       const c = trackCenter(track.path, time - track.start);
       if (c) ox = c[0];
@@ -412,11 +428,11 @@ export default function Editor() {
           <div className="min-h-0 flex-1 overflow-y-auto p-4">
             {tab === "reframe" && (
               <ReframePanel edit={edit} setE={setE} gaming={P.settings.gaming_mode} detectedFacecam={P.facecam}
-                track={track} trackState={trackState} srcCanvasRef={srcCanvasRef} videoRef={videoRef} />
+                track={track} trackState={trackState} srcCanvasRef={srcCanvasRef} srcAspect={srcAspect} />
             )}
             {tab === "captions" && options && <CaptionPanel style={style} setS={setS} setStyle={setStyle} options={options} />}
             {tab === "transcript" && (
-              <TranscriptPanel clip={clip} onSeek={seek} onSaved={(c) => { setClip({ ...clip, segments: c.segments, words: c.words, transcript: c.transcript, custom_words: c.custom_words }); setWordsVersion((v) => v + 1); }} style={style} setS={setS} />
+              <TranscriptPanel key={`${clip.start}-${clip.end}-${wordsVersion}`} clip={clip} onSeek={seek} onSaved={(c) => { setClip({ ...clip, segments: c.segments, words: c.words, transcript: c.transcript, custom_words: c.custom_words }); setWordsVersion((v) => v + 1); }} style={style} setS={setS} />
             )}
             {tab === "details" && <DetailsPanel clip={clip} onSaved={(c) => setClip({ ...clip, title: c.title, social: c.social })} />}
             {tab === "export" && (
@@ -494,10 +510,10 @@ const LAYOUTS: { id: string; label: string; desc: string; patch: Partial<Edit>; 
     patch: { layout: "crop", reframe: "manual" }, match: (e) => e.layout === "crop" && e.reframe === "manual" },
 ];
 
-function ReframePanel({ edit, setE, gaming, detectedFacecam, track, trackState, srcCanvasRef, videoRef }: {
+function ReframePanel({ edit, setE, gaming, detectedFacecam, track, trackState, srcCanvasRef, srcAspect }: {
   edit: Edit; setE: (p: Partial<Edit>) => void; gaming: boolean; detectedFacecam: Edit["facecam"];
   track: { face_ratio: number } | null; trackState: string;
-  srcCanvasRef: React.RefObject<HTMLCanvasElement | null>; videoRef: React.RefObject<HTMLVideoElement | null>;
+  srcCanvasRef: React.RefObject<HTMLCanvasElement | null>; srcAspect: number;
 }) {
   const drag = useRef<null | { mode: "move" | "resize" | "crop"; x: number; y: number; r: NonNullable<Edit["facecam"]> | null }>(null);
   const norm = (e: React.PointerEvent) => {
@@ -521,8 +537,6 @@ function ReframePanel({ edit, setE, gaming, detectedFacecam, track, trackState, 
     else if (d.mode === "move" && d.r) setE({ facecam: { ...d.r, x: clamp(d.r.x + p.x - d.x, 0, 1 - d.r.w), y: clamp(d.r.y + p.y - d.y, 0, 1 - d.r.h) } });
     else if (d.mode === "resize" && d.r) setE({ facecam: { ...d.r, w: clamp(d.r.w + p.x - d.x, 0.04, 1 - d.r.x), h: clamp(d.r.h + p.y - d.y, 0.04, 1 - d.r.y) } });
   };
-  const v = videoRef.current;
-  const srcAspect = v?.videoWidth ? v.videoWidth / v.videoHeight : 16 / 9;
   const needsFacecam = edit.layout === "split" || edit.layout === "facecam_overlay";
   return (
     <div className="space-y-5">
@@ -572,6 +586,11 @@ function ReframePanel({ edit, setE, gaming, detectedFacecam, track, trackState, 
               ? "The full game frame is shown edge to edge; blurred gameplay fills the rest (no black bars). Use Zoom to enlarge it."
               : "Gameplay fills its panel; the sides of the game frame are cropped."}
           </p>
+          <div className="mt-3">
+            <Toggle checked={edit.hide_cam_in_gameplay !== false} onChange={(v) => setE({ hide_cam_in_gameplay: v })}
+              label="Hide the original facecam inside the gameplay"
+              hint="Erases the stream's built-in cam overlay from the game picture so you don't appear twice." />
+          </div>
         </div>
       )}
 
@@ -717,7 +736,7 @@ function TranscriptPanel({ clip, onSeek, onSaved, style, setS }: { clip: ClipDet
   const [segs, setSegs] = useState<Segment[]>(clip.segments);
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
-  useEffect(() => { setSegs(clip.segments); setDirty(false); }, [clip.segments]);
+  // drafts reset when the clip range or transcript changes: the parent remounts this panel via `key`
   const save = async () => {
     setBusy(true);
     try {

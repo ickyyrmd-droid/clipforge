@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 import wave
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 import numpy as np
 
@@ -42,6 +42,9 @@ def analyze(wav_path: Path, on_progress: Callable[[float], None] | None = None,
     floor = float(np.percentile(db, 10))
     speech_level = float(np.percentile(db, 70))
     silence_thr = max(floor + 6.0, min(-38.0, speech_level - 18.0))
+    # Audio without real pauses (constant game sound / music bed) has floor ≈ speech level; never let
+    # the threshold climb to within 10 dB of normal speech, or ordinary talking would count as silence.
+    silence_thr = min(silence_thr, speech_level - 10.0)
     silent = db < silence_thr
     # Local baseline (median over 30 s blocks, *voiced frames only*) so loud moments
     # are relative to the streamer's normal speaking volume — pauses/silence must not

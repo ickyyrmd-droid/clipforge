@@ -24,9 +24,10 @@ from . import cuda_env
 
 cuda_env.setup()
 
-from . import db, hardware, jobs, settings_store  # noqa: E402
+from . import autopilot, db, hardware, jobs, settings_store  # noqa: E402
 from .config import API_PORT, DATA_DIR, EXPORTS_DIR, FRONTEND_ORIGINS, PROJECTS_DIR, TMP_DIR, clip_dir, project_dir  # noqa: E402
 from .pipeline import captions, importer, llm, media, moments, process, reframe, render  # noqa: E402,F401
+
 
 @asynccontextmanager
 async def lifespan(_app):
@@ -46,7 +47,8 @@ VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".flv", ".ts", ".
 
 DEFAULT_SETTINGS = {"min_duration": 15, "max_duration": 60, "target_duration": 30, "clip_count": None,
                     "style": "general", "gaming_mode": False, "preferred_moments": [], "language": "auto",
-                    "density": "normal", "max_height": 1080}
+                    "density": "normal", "max_height": 1080,
+                    "fast_visual": False}
 
 
 @app.middleware("http")
@@ -490,8 +492,9 @@ def waveform(pid: str, start: float, end: float, points: int = 600):
     f = PROJECTS_DIR / pid / "audio.npz"
     if not f.exists():
         return {"start": start, "end": end, "values": []}
-    from .pipeline import audio_analysis
     import numpy as np
+
+    from .pipeline import audio_analysis
     a = audio_analysis.load(f)
     seg = audio_analysis.window(a["rms_db"], max(0.0, start), end)
     points = max(10, min(2000, points))
@@ -879,6 +882,80 @@ def job_file(jid: str):
         _404("File not available")
     p = Path(j["result"]["path"])
     return FileResponse(p, filename=p.name, content_disposition_type="attachment")
+
+
+# ---------------------------------------------------------------------------------- autopilot
+@app.post("/api/autopilot")
+def autopilot_start(body: dict = Body(...)):
+    """Paste a link or a file path: download/record, find moments, export, QC and organize - all automatic."""
+    src = (body.get("source") or "").strip().strip('"')
+    if not src:
+        raise HTTPException(422, "Paste a YouTube / VOD link or the path of a video file.")
+    if not re.match(r"^https?://", src, re.I):
+        p = Path(src)
+        if not p.is_file():
+            raise HTTPException(422, "That is not a link, and no video file exists at that path.")
+        if p.suffix.lower() not in VIDEO_EXTS:
+            raise HTTPException(422, f"Unsupported file type {p.suffix}.")
+    else:
+        try:
+            importer.validate_url(src)
+        except importer.ImportRefused as e:
+            raise HTTPException(422, str(e)) from e
+    return autopilot.start(src, body.get("options") or {})
+
+
+@app.get("/api/autopilot")
+def autopilot_list():
+    return autopilot.list_runs()
+
+
+@app.get("/api/autopilot/{rid}")
+def autopilot_get(rid: str):
+    r = autopilot.get(rid)
+    if not r:
+        _404("Run not found")
+    return autopilot.describe(r, with_clips=True)
+
+
+@app.post("/api/autopilot/{rid}/stop")
+def autopilot_stop(rid: str):
+    r = autopilot.stop(rid)
+    if not r:
+        _404("Run not found")
+    return r
+
+
+@app.delete("/api/autopilot/{rid}")
+def autopilot_delete(rid: str):
+    if not autopilot.remove(rid):
+        raise HTTPException(409, "Stop the run first (finished files are never deleted from here).")
+    return {"ok": True}
+
+
+@app.post("/api/autopilot/{rid}/reveal")
+def autopilot_reveal(rid: str, file: str | None = None):
+    r = autopilot.get(rid)
+    d = autopilot.describe(r) if r else None
+    if not d or not d.get("folder") or not Path(d["folder"]).is_dir():
+        _404("Output folder not available yet")
+    target = autopilot.file_path(rid, file) if file else None
+    if os.name == "nt":
+        if target:
+            subprocess.Popen(["explorer", "/select,", str(target)])
+        else:
+            subprocess.Popen(["explorer", str(Path(d["folder"]))])
+    return {"ok": True}
+
+
+@app.get("/api/autopilot/{rid}/file")
+def autopilot_file(rid: str, path: str, download: bool = False):
+    p = autopilot.file_path(rid, path)
+    if not p:
+        _404("File not found")
+    return FileResponse(p, filename=p.name if download else None,
+                        content_disposition_type="attachment" if download else "inline",
+                        headers={"Cache-Control": "no-cache"})
 
 
 # --------------------------------------------------------------------------------------- jobs

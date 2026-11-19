@@ -1,9 +1,30 @@
 # ClipForge Studio
 
+[![CI](https://github.com/druvemedia/clipforge/actions/workflows/ci.yml/badge.svg)](https://github.com/druvemedia/clipforge/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-orange.svg)](LICENSE)
+
 A local AI video-clipping studio. It turns long videos, YouTube/VOD links and multi-hour livestream
-recordings into vertical short clips with face-tracked reframing and animated captions. It runs
-entirely on your own computer at **http://localhost:3000**. There's no cloud service and no account,
-and nothing is uploaded.
+recordings into vertical short clips (Reels, Shorts, TikTok) with face-tracked reframing and animated
+captions. It runs entirely on your own computer at **http://localhost:3000**. There's no cloud
+service and no account, and nothing is uploaded.
+
+## Two ways to make clips: Autopilot or New Project
+
+Both use the same AI engine (transcription, moment detection, reframing, captions). They differ in
+how much you control:
+
+| | **Autopilot** | **New Project** |
+|---|---|---|
+| You provide | Just a link or a file path | Source + preferences (style, length, number of clips, moment types, language, caption preset) |
+| Choosing clips | Automatic: the best moments are kept | You review every suggestion, select or reject, add manual clips |
+| Editing | None needed (smart framing + captions applied) | Full editor: trim, 6 layouts, crop, caption styling, transcript, social text |
+| Output | Finished, numbered clips with thumbnails, metadata and a QC report in `Videos\Clipped Videos\<title>` | The exports you choose, in `data\exports` and the Clip Library |
+| Live streams | Clips a stream **while it's still live** | Finished recordings / VODs only |
+| Best for | Long streams and "just give me clips" | Polished posts where you want control |
+
+Autopilot runs also show up in **My Projects**, so you can open any Autopilot clip in the editor later
+and re-export it. Under the hood, Autopilot is `scripts/autoclip.py run <source>` (and
+`scripts/liveclip.py` for live streams), driving the same local API the UI uses.
 
 ## Quick start (Windows)
 
@@ -22,6 +43,19 @@ FFmpeg on PATH (`winget install Gyan.FFmpeg`; setup offers to install it). An NV
 (127.0.0.1:8000) and UI (127.0.0.1:3000) in two minimized log windows. It never starts a second copy:
 if the app is already running, it reuses it and just opens the browser.
 
+### Platform support
+
+Windows 10/11 is the supported, tested platform: the one-click scripts, NVENC detection and
+*Show in Explorer* are Windows features. The app itself is plain Python + Node, and CI is set up to
+run the backend test suite on Ubuntu as well as Windows. On Linux/macOS you can run it by hand
+(community-supported, less tested):
+
+```bash
+python3 -m venv backend/.venv && backend/.venv/bin/pip install -r backend/requirements.txt
+backend/.venv/bin/python backend/run.py                       # API on 127.0.0.1:8000
+cd frontend && npm ci && NEXT_TELEMETRY_DISABLED=1 npx next build && npx next start -H 127.0.0.1 -p 3000
+```
+
 ## Workflow
 
 1. **New Project.** Pick one of three sources:
@@ -37,23 +71,40 @@ if the app is already running, it reuses it and just opens the browser.
    transcribing → analyzing → finding moments → generating clips. Progress comes from the actual work
    (FFmpeg time, transcribed seconds, frames analyzed). Jobs can be cancelled and retried, and a retry
    reuses finished stages and transcript chunks.
-4. **Review.** Every clip shows a thumbnail, title, timestamps, duration, tags, a 0–100 ranking score
-   with a per-dimension breakdown, the reason it was picked, the transcript, and social suggestions.
-   You can select or reject clips, preview the original segment, add a manual clip, re-detect with
-   new settings, or ask for fresh candidates.
-5. **Edit.** The editor has a live 9:16/1:1/16:9 preview of the exact FFmpeg layout, playback,
-   timeline trimming with a waveform, precise timestamp inputs, and these panels:
-   * **Reframe**: auto face tracking, center or manual crop, zoom, drag-to-position, lock crop;
-     layouts *Reframe crop*, *Full frame + blur*, *Facecam + gameplay split* and *Gameplay + cam
-     overlay*; facecam box editing.
+4. **Review.** Every clip card shows its **rendered 9:16 preview** (plays on hover; rendered
+   automatically in the background after analysis and flagged "outdated" after edits), title,
+   timestamps, duration, tags, a 0–100 ranking score with a per-dimension breakdown, the reason it was
+   picked, the transcript, and social suggestions. You can select or reject clips, switch the preview
+   between the final vertical clip and the original segment, add a manual clip, re-detect with new
+   settings, or ask for fresh candidates.
+5. **Edit.** The editor opens in **9:16 (Reels · Shorts · TikTok)** and shows the actual exported
+   composition (layout, crop and captions), with 1:1 and 16:9 one click away. It also has playback,
+   timeline trimming with a waveform, precise timestamp inputs, a **Safe zones** overlay showing where
+   the platform UI covers the video, and these panels:
+   * **Reframe**: six layouts: *Full-screen vertical*, *Speaker tracking* (face tracking + active
+     speaker), *Gameplay + facecam overlay*, *Gameplay + facecam split*, *Blurred background*
+     (whole landscape frame centered) and *Manual crop*. Also zoom, drag-to-position, lock crop,
+     facecam box editing, gameplay framing (*Whole gameplay, no crop* or *Fill panel*), and hiding the
+     stream's built-in cam inside the gameplay so you don't appear twice.
    * **Captions**: 7 presets plus custom font, size, colors, highlight, outline, shadow, box
      background, position, characters per line, lines, and the animations highlight / pop / karaoke /
      word-by-word / fade.
    * **Text**: edit the transcript (captions update), adjust timing offsets.
    * **Social**: title, hook, Shorts title, description, hashtags and caption, with copy buttons.
-   * **Export**: 1080/720/480p, aspect, quality or bitrate, NVENC or CPU, burned or no subtitles,
-     loudness normalization, text watermark, file name, a real FFmpeg preview render, and the list of
-     past exports.
+   * **Export**: presets *Instagram Reels*, *YouTube Shorts*, *TikTok* (1080×1920), *Square Social*
+     (1080×1080) and *YouTube Landscape* (1920×1080), or custom 1080/720/480p and aspect. Plus quality
+     or bitrate, NVENC or CPU, burned or no subtitles, loudness normalization, text watermark, file
+     name, a real FFmpeg preview render, and the list of past exports.
+
+   **Output format:** MP4, H.264 High, yuv420p, AAC 48 kHz stereo, constant frame rate. The source
+   frame rate is kept when it's a standard rate (23.976–60). Variable or odd rates snap to the nearest
+   standard rate, and anything above 60 fps is capped at 60. After rendering, each file is probed and
+   the export fails if its size doesn't match the chosen preset.
+
+   **Captions on phones:** sizes refer to the frame's short side (86 px on 1080×1920 by default). With
+   *Keep captions inside the safe area* on (the default), each line is limited to the safe width and
+   the caption block is kept out of the top 12%, the bottom 22% and the right-side button column of
+   9:16 video. These are the conservative union of Reels, Shorts and TikTok overlays.
 6. **Export.** Export one clip, the checked/selected clips, or ZIP them. Existing files are never
    overwritten without asking: a single export asks *Overwrite / Keep both*, and batch exports always
    keep both.
@@ -100,9 +151,13 @@ words ─▶ sentences ─▶ candidate windows
   and the reaction.
 * The **facecam is detected automatically**: a small, stable face cluster away from the frame center,
   with its overlay border located from straight edges that persist across frames. Then:
-  * The default layout is **Facecam + gameplay split** (cam on top), or *Full frame + blur* when no
-    cam is found.
-  * The gameplay crop slides away from the cam region so the facecam isn't shown twice.
+  * The default is **gameplay-first**. *Facecam + gameplay split* puts the cam on top (35%) and the
+    **whole** game frame at full width directly under it, with blurred gameplay filling the space
+    below where the captions sit. When no cam is found, the default is *Blurred background*. Nothing
+    is cropped from the gameplay unless you choose *Fill panel*.
+  * The stream's original cam overlay is erased from the gameplay picture (FFmpeg `delogo`), and in
+    *Fill* mode the gameplay crop also slides away from the cam region, so the facecam isn't shown
+    twice. Overlay cams are placed inside the platform safe zone.
   * Auto face-reframing ignores the facecam, so the crop never chases the streamer's face off the
     gameplay.
 * All four gaming layouts are available: full gameplay vertical crop, gameplay + facecam overlay,
@@ -186,6 +241,19 @@ See [docs/RESEARCH.md](docs/RESEARCH.md) for the component evaluation and licens
 |---|---|
 | "Backend offline" in the sidebar | Look at the minimized *ClipForge API* window; restart with `start.bat`. |
 | Transcription runs on CPU although you have an NVIDIA GPU | *Settings → Hardware* shows the fallback reason. Run `setup.bat` to (re)install `nvidia-cublas-cu12` and update the NVIDIA driver. |
-| A URL import fails | Private, members-only, age-restricted, DRM-protected and live-in-progress videos are refused by design. Download the file yourself if you have the rights, then import it locally. |
+| A URL import fails | Private, members-only, age-restricted and DRM-protected videos are refused by design. Download the file yourself if you have the rights, then import it locally. A stream that's still live can't be a New Project; paste it into **Autopilot** to clip it while it runs. |
 | Port 3000/8000 busy | `stop.bat`, or close the other program using the port. |
 | Want a different data location | Set the `CLIPFORGE_DATA_DIR` environment variable before `start.bat`. |
+
+## Contributing
+
+Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for the dev setup and
+the checks CI runs (Ruff + pytest for the backend, ESLint + TypeScript + build for the UI), and
+please follow the [Code of Conduct](CODE_OF_CONDUCT.md). Report security issues privately as
+described in [SECURITY.md](SECURITY.md). Changes are tracked in [CHANGELOG.md](CHANGELOG.md).
+
+## License
+
+[MIT](LICENSE) © ClipForge Studio contributors. Third-party components and their licenses are
+listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Only import and publish content you own
+or have permission to use.

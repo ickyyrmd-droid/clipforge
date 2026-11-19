@@ -8,6 +8,7 @@ import { JobRow } from "@/components/jobs";
 import { useApi } from "@/lib/hooks";
 import type { Stats } from "@/lib/api";
 import { fmtBytes } from "@/lib/format";
+import { AutopilotStart } from "@/components/autopilot-start";
 
 function Stat({ icon: Icon, label, value, sub }: { icon: typeof Film; label: string; value: React.ReactNode; sub?: React.ReactNode }) {
   return (
@@ -35,6 +36,7 @@ export default function Dashboard() {
           </Link>
         }
       />
+      <div className="mb-8"><AutopilotStart /></div>
       {error && <ErrorNote>{error}</ErrorNote>}
       {!data && !error && <Spinner />}
       {data && (

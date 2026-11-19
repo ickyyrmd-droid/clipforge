@@ -214,6 +214,7 @@ export interface Edit {
   split_ratio: number;
   facecam_size: number;
   gameplay_fit: "fill" | "fit";
+  hide_cam_in_gameplay?: boolean;
   caption_style: Partial<CaptionStyle> | null;
 }
 
@@ -326,3 +327,39 @@ export const ACTIVE_STATUSES: JobStatus[] = [
   "queued", "importing", "extracting_audio", "transcribing", "analyzing", "finding_moments", "generating_clips", "rendering",
 ];
 export const isActive = (s: JobStatus) => ACTIVE_STATUSES.includes(s);
+
+// ------------------------------------------------------------------ autopilot
+export interface AutopilotClip {
+  file: string;
+  title: string;
+  duration: number | null;
+  at: string | null;
+  at_seconds: number | null;
+  hook: string | null;
+  hashtags: string[];
+  category: string | null;
+  description: string | null;
+  thumb: string | null;
+  size: number;
+}
+
+export interface AutopilotRun {
+  id: string;
+  source: string;
+  status: "running" | "completed" | "failed" | "stopped";
+  live: boolean;
+  stream_ended: boolean;
+  title: string;
+  phase: string;
+  folder: string | null;
+  clip_count: number;
+  started_at: number;
+  ended_at: number | null;
+  error: string | null;
+  summary: { total_seconds?: number; clips?: number } | null;
+  clips?: AutopilotClip[];
+  log_tail?: string[];
+}
+
+export const autopilotFile = (runId: string, path: string, bust?: number | string | null) =>
+  mediaUrl(`/autopilot/${runId}/file?path=${encodeURIComponent(path)}`, bust);

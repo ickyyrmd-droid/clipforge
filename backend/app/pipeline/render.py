@@ -12,15 +12,15 @@ import hashlib
 import json
 import re
 import shutil
+import threading
 import time
 from pathlib import Path
-from typing import Any
 
-from . import captions, reframe
-from .media import FFmpegError, probe, run_ffmpeg
 from .. import db, hardware
 from ..config import EXPORTS_DIR, TMP_DIR, clip_dir, project_dir
 from ..jobs import JobContext
+from . import captions, reframe
+from .media import FFmpegError, detect_active_area, probe, run_ffmpeg
 
 QUALITY = {
     "high": {"cq": 19, "crf": 18, "x264_preset": "slow", "nv_preset": "p6"},
@@ -157,6 +157,16 @@ def build_graph(info: dict, edit: dict, W: int, H: int, dur: float, track: dict 
     if layout == "fit_blur":
         return fit_panel("0:v", "fb", W, H, "center") + f";[fb]null{tail}[vout]"
     fc = edit.get("facecam")
+
+    def hide_cam() -> str:
+        """Remove the original facecam overlay from the gameplay picture (it is shown separately),
+        so the streamer doesn't appear twice. delogo interpolates the area from its border."""
+        if not fc or not edit.get("hide_cam_in_gameplay", True):
+            return ""
+        x, y = max(1, int(fc["x"] * sw)), max(1, int(fc["y"] * sh))
+        w = min(int(fc["w"] * sw), sw - x - 2)
+        h = min(int(fc["h"] * sh), sh - y - 2)
+        return f"delogo=x={x}:y={y}:w={w}:h={h}," if w > 4 and h > 4 else ""
     if layout == "split" and fc:
         fh = _even(H * float(edit.get("split_ratio", 0.4)))
         gh = H - fh
@@ -166,12 +176,13 @@ def build_graph(info: dict, edit: dict, W: int, H: int, dur: float, track: dict 
         cam = f"[f]crop=w={fcw}:h={fch}:x={fx}:y={fy},scale={W}:{fh}:flags=lanczos,setsar=1[cam];"
         if fit:
             # gameplay-first: full gameplay width right next to the cam, blur fills the rest
-            game = fit_panel("g", "game", W, gh, "top" if top_first else "bottom")
+            game = f"[g]{hide_cam()}null[g2];" + fit_panel("g2", "game", W, gh, "top" if top_first else "bottom")
         else:
-            game = f"[g]{gameplay_crop(W / gh, 'crop@g')},scale={W}:{gh}:flags=lanczos,setsar=1[game]"
+            game = f"[g]{hide_cam()}{gameplay_crop(W / gh, 'crop@g')},scale={W}:{gh}:flags=lanczos,setsar=1[game]"
         return f"[0:v]split=2[g][f];{cam}{game};{order}vstack=inputs=2{tail}[vout]"
     if layout == "facecam_overlay" and fc:
-        cam_w = _even(W * float(edit.get("facecam_size", 0.42)))
+        # facecam_size is a fraction of the frame width on vertical video; wide frames get a smaller cam
+        cam_w = _even(min(W, H) * float(edit.get("facecam_size", 0.42)) * (1.0 if W <= H else 0.9))
         fcw, fch, fx, fy = reframe.region_crop(sw, sh, fc, fc["w"] * sw / max(1, fc["h"] * sh))
         pos = edit.get("facecam_position", "top-left")
         if pos in ("top", "bottom"):
@@ -180,9 +191,9 @@ def build_graph(info: dict, edit: dict, W: int, H: int, dur: float, track: dict 
         px = str(int(W * safe["left"])) if "left" in pos else f"W-w-{int(W * safe['right'])}"
         py = str(int(H * (safe["top"] + 0.01))) if "top" in pos else f"H-h-{int(H * (safe['bottom'] + 0.01))}"
         if fit:
-            bg = fit_panel("g", "bg", W, H, "center")
+            bg = f"[g]{hide_cam()}null[g2];" + fit_panel("g2", "bg", W, H, "center")
         else:
-            bg = f"[g]{gameplay_crop(W / H, 'crop@g')},scale={W}:{H}:flags=lanczos,setsar=1[bg]"
+            bg = f"[g]{hide_cam()}{gameplay_crop(W / H, 'crop@g')},scale={W}:{H}:flags=lanczos,setsar=1[bg]"
         b = max(2, _even(W / 270))
         return (f"[0:v]split=2[g][f];{bg};"
                 f"[f]crop=w={fcw}:h={fch}:x={fx}:y={fy},scale={cam_w}:-2:flags=lanczos,"
@@ -209,6 +220,55 @@ def preview_signature(clip: dict, project: dict) -> str:
                       round(clip["end"], 2), bool(clip.get("words")), len(clip.get("words") or [])],
                      sort_keys=True, default=str)
     return hashlib.md5(raw.encode()).hexdigest()[:12]
+
+
+_area_lock = threading.Lock()
+
+
+def active_area(project: dict, clip: dict) -> list[int] | None:
+    """The clip window's picture area without baked-in black bars (cached per clip time range)."""
+    start, end = float(clip["start"]), float(clip["end"])
+    f = clip_dir(project["id"], clip["id"]) / "active_area.json"
+    key = f"{start:.2f}-{end:.2f}"
+    with _area_lock:
+        try:
+            cached = json.loads(f.read_text())
+            if cached.get("key") == key:
+                return cached.get("area")
+        except (OSError, ValueError):
+            pass
+    try:
+        area = detect_active_area(project["media_path"], start, end, int(project["width"]), int(project["height"]))
+    except Exception:  # noqa: BLE001 - detection is an optimisation, never a reason to fail a render
+        area = None
+    with _area_lock:
+        f.write_text(json.dumps({"key": key, "area": area}))
+    return area
+
+
+def _remap_to_area(edit: dict, track: dict | None, area: list[int], sw: int, sh: int) -> tuple[dict, dict | None]:
+    """Convert full-frame normalized coordinates into the cropped active area."""
+    ax, ay, aw, ah = area
+
+    def nx(v: float) -> float:
+        return min(1.0, max(0.0, (v * sw - ax) / aw))
+
+    def ny(v: float) -> float:
+        return min(1.0, max(0.0, (v * sh - ay) / ah))
+
+    e = dict(edit)
+    if "offset_x" in e and e["offset_x"] is not None:
+        e["offset_x"] = nx(float(e["offset_x"]))
+    if "offset_y" in e and e["offset_y"] is not None:
+        e["offset_y"] = ny(float(e["offset_y"]))
+    fc = e.get("facecam")
+    if fc:
+        x0, y0 = nx(fc["x"]), ny(fc["y"])
+        x1, y1 = nx(fc["x"] + fc["w"]), ny(fc["y"] + fc["h"])
+        e["facecam"] = {**fc, "x": x0, "y": y0, "w": max(0.01, x1 - x0), "h": max(0.01, y1 - y0)}
+    if track and track.get("path"):
+        track = {**track, "path": [[t, nx(cx), ny(cy)] for t, cx, cy in track["path"]]}
+    return e, track
 
 
 def render_clip(ctx: JobContext, project: dict, clip: dict, opts: dict, preview: bool = False,
@@ -246,6 +306,14 @@ def render_clip(ctx: JobContext, project: dict, clip: dict, opts: dict, preview:
                                           on_progress=lambda f: prog(0.25 * f))
             tpath.write_text(json.dumps(track))
         ctx.log(f"Face track: {track['face_ratio']:.0%} of samples had a face ({track['detector']})")
+    # 1b) trim letterbox/pillarbox bars baked into the source so they never get zoomed into the frame
+    area = active_area(project, clip)
+    pre = ""
+    if area:
+        edit, track = _remap_to_area(edit, track, area, info["width"], info["height"])
+        info = {**info, "width": area[2], "height": area[3]}
+        pre = f"[0:v]crop={area[2]}:{area[3]}:{area[0]}:{area[1]}[src];"
+        ctx.log(f"Trimming source borders: active area {area[2]}x{area[3]} at {area[0]},{area[1]}")
     prog(0.25)
 
     # 2) captions
@@ -270,6 +338,8 @@ def render_clip(ctx: JobContext, project: dict, clip: dict, opts: dict, preview:
 
     # 3) encode
     graph = build_graph(info, edit, W, H, dur, track, work, subs)
+    if pre:
+        graph = pre + graph.replace("[0:v]", "[src]")
     encoder = hardware.best_encoder(opts.get("encoder", "auto"))
     quality = "small" if preview else opts.get("quality", "balanced")
     bitrate = None if preview else (float(opts["bitrate"]) if opts.get("bitrate") else None)

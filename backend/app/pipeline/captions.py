@@ -17,7 +17,7 @@ FONTS = ["Arial", "Arial Black", "Impact", "Segoe UI", "Segoe UI Black", "Segoe 
          "Tahoma", "Trebuchet MS", "Georgia", "Bahnschrift", "Calibri", "Cambria", "Consolas", "Comic Sans MS"]
 
 BASE: dict[str, Any] = {
-    "preset": "bold_highlight", "enabled": True, "font_family": "Arial Black", "font_size": 78, "bold": True,
+    "preset": "bold_highlight", "enabled": True, "font_family": "Arial Black", "font_size": 86, "bold": True,
     "uppercase": True, "text_color": "#FFFFFF", "highlight_color": "#FFE14D", "outline_color": "#000000",
     "outline_width": 6, "shadow": 2, "shadow_color": "#000000", "background": "none", "bg_color": "#000000",
     "bg_opacity": 0.55, "position_y": 70, "max_chars": 16, "max_lines": 2, "animation": "highlight",
@@ -31,7 +31,7 @@ PRESETS: dict[str, dict[str, Any]] = {
                     "text_color": "#FFFFFF", "highlight_color": "#FFFFFF", "outline_width": 4, "shadow": 1,
                     "animation": "none", "max_chars": 22, "max_lines": 2, "position_y": 70},
     "bold_highlight": {},
-    "gaming": {"font_family": "Impact", "font_size": 86, "bold": False, "uppercase": True,
+    "gaming": {"font_family": "Impact", "font_size": 94, "bold": False, "uppercase": True,
                "text_color": "#FFFFFF", "highlight_color": "#39FF14", "outline_width": 7, "shadow": 4,
                "animation": "pop", "max_chars": 14, "max_lines": 2, "position_y": 72},
     "podcast": {"font_family": "Segoe UI Black", "font_size": 66, "bold": True, "uppercase": False,
@@ -125,6 +125,11 @@ def layout(words: list[dict], clip_start: float, clip_end: float, style: dict) -
         if e <= 0 or s >= clip_end - clip_start:
             continue
         text = _token(w["w"], bool(style.get("uppercase")))
+        if text and ws and re.match(r"^[,.'’%:;!?)\-]", text) and not w["w"][:1].isspace():
+            # Whisper sub-word continuation ("18" + ",000", "it" + "'s"): glue it to the previous word
+            ws[-1]["w"] += text
+            ws[-1]["e"] = round(max(ws[-1]["e"], e), 3)
+            continue
         if text:
             ws.append({"s": max(0.0, round(s, 3)), "e": round(max(s + 0.05, e), 3), "w": text})
     pages: list[dict] = []
@@ -261,7 +266,7 @@ def to_ass(pages: list[dict], style: dict, width: int, height: int, watermark: d
             elif anim == "karaoke":
                 parts, idx = [], 0
                 cursor = p["start"]
-                for ln_i, ln in enumerate(p["lines"]):
+                for ln in p["lines"]:
                     toks = []
                     for w in ln:
                         lead = max(0, int(round((w["s"] - cursor) * 100)))

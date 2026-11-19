@@ -132,7 +132,9 @@ def choose_settings(meta: dict, args) -> dict:
     max_h = args.max_height or (1440 if (not gaming and minutes <= 45) else 1080)
     return {"style": style, "gaming_mode": gaming, "min_duration": 15, "max_duration": 90,
             "target_duration": target, "clip_count": args.count or target_count(minutes),
-            "language": args.language or "auto", "max_height": max_h, "density": "normal"}
+            "language": args.language or "auto", "max_height": max_h, "density": "normal",
+            # long videos: keyframe-only motion/scene analysis (10-100x faster decode, same moments found)
+            "fast_visual": minutes > 20}
 
 
 def state_path(pid: str) -> Path:
@@ -179,7 +181,17 @@ def analyze(args) -> str:
         log(f"Local file: {info['name']} ({hms(info['duration'])}, {info['width']}x{info['height']})")
     else:
         log("Reading video information")
-        _, meta = api("POST", "/sources/inspect", {"url": src}, timeout=180)
+        try:
+            _, meta = api("POST", "/sources/inspect", {"url": src}, timeout=180)
+        except RuntimeError as e:
+            if "live or upcoming" not in str(e):
+                raise
+            log("This is a livestream that is still running - switching to live mode (scripts/liveclip.py)")
+            cmd = [sys.executable, "-I", str(Path(__file__).with_name("liveclip.py")), src]
+            for flag, val in (("--out", args.out), ("--count-per-hour", None)):
+                if val:
+                    cmd += [flag, str(val)]
+            raise SystemExit(subprocess.call(cmd)) from None
         source = {"type": "url", "url": meta["url"], "meta": meta}
         source_type = "livestream" if meta.get("was_live") else "youtube"
         log(f"Video: {meta['title']} | {meta.get('uploader')} | {hms(meta.get('duration') or 0)} | "
@@ -351,6 +363,108 @@ def apply_edits(pid: str, edits_path: str | None) -> None:
     log(f"Applied review edits to {n} clips")
 
 
+def export_options(quality: str = "high") -> dict:
+    return {"resolution": "1080", "aspect": "9:16", "quality": quality, "encoder": "auto",
+            "burn_subtitles": True, "normalize_audio": True}
+
+
+def render_and_check(items: list[tuple[int, dict]], folder: Path, opts: dict, on_ready=None,
+                     label=lambda c: c["title"]) -> dict[int, dict]:
+    """Export clips through ClipForge (parallel render lane), QC each file as soon as it lands, re-export
+    failures once on CPU, link passing files into `folder` as clip_NNN.mp4 with a thumbnail.
+    Returns {num: {"clip", "qc", "export_path"}}; on_ready(num, result) fires per finished clip."""
+    (folder / "thumbnails").mkdir(parents=True, exist_ok=True)
+    (folder / "metadata").mkdir(parents=True, exist_ok=True)
+
+    def submit(i: int, c: dict, encoder: str | None = None) -> str:
+        o = {**opts, "filename": f"clip_{i:03d}"}
+        if encoder:
+            o["encoder"] = encoder
+        _, j = api("POST", f"/clips/{c['id']}/export", {"options": o, "keep_both": True})
+        return j["id"]
+
+    waiting = {submit(i, c): (i, c) for i, c in items}
+    results: dict[int, dict] = {}
+    pool = cf.ThreadPoolExecutor(max_workers=3)
+    pending_qc: dict[cf.Future, tuple[int, dict, dict]] = {}
+    retried: set[str] = set()
+    last_log = time.time()
+    while waiting or pending_qc:
+        for jid in list(waiting):
+            try:
+                _, j = api("GET", f"/jobs/{jid}")
+            except Exception:  # noqa: BLE001 - transient API hiccup
+                continue
+            if j["status"] not in FINAL:
+                continue
+            i, c = waiting.pop(jid)
+            if j["status"] == "completed":
+                path = Path(j["result"]["path"])
+                fut = pool.submit(qc_clip, path, c["end"] - c["start"],
+                                  folder / "metadata" / "contact_sheets" / f"clip_{i:03d}.jpg")
+                pending_qc[fut] = (i, c, j)
+            elif c["id"] not in retried:
+                retried.add(c["id"])
+                log(f"clip_{i:03d} export {j['status']}: {(j.get('error') or '').splitlines()[0][:160] if j.get('error') else ''}"
+                    " - retrying on CPU")
+                waiting[submit(i, c, "libx264")] = (i, c)
+            else:
+                results[i] = {"clip": c, "qc": {"ok": False, "issues": [f"export {j['status']}"], "warnings": []}}
+                if on_ready:
+                    on_ready(i, results[i])
+        for fut in [f for f in pending_qc if f.done()]:
+            i, c, j = pending_qc.pop(fut)
+            qc = fut.result()
+            src = Path(j["result"]["path"])
+            if not qc["ok"] and c["id"] not in retried:
+                retried.add(c["id"])
+                log(f"clip_{i:03d} failed QC ({'; '.join(qc['issues'])}) - re-exporting on CPU")
+                waiting[submit(i, c, "libx264")] = (i, c)
+                continue
+            results[i] = {"clip": c, "qc": qc, "export_path": str(src)}
+            if qc["ok"]:
+                link_or_copy(src, folder / f"clip_{i:03d}.mp4")
+                peak_rel = min(max(1.0, qc["duration"] * 0.3), qc["duration"] - 0.5)
+                make_thumb(src, peak_rel, folder / "thumbnails" / f"clip_{i:03d}.jpg")
+                log(f"clip_{i:03d} ready ({qc['duration']:.0f}s, {qc['size_mb']} MB) - {label(c)[:70]}")
+            else:
+                log(f"clip_{i:03d} REJECTED by QC: {'; '.join(qc['issues'])}")
+            if on_ready:
+                on_ready(i, results[i])
+        if time.time() - last_log > 30 and waiting:
+            log(f"... {len(results)}/{len(items)} done, {len(waiting)} rendering/queued")
+            last_log = time.time()
+        time.sleep(1.0)
+    pool.shutdown()
+    return results
+
+
+def clip_record(i: int, c: dict, qc: dict, offset: float = 0.0, source_url: str | None = None) -> dict:
+    """Metadata for one delivered clip; `offset` converts chunk-relative times to source/stream time."""
+    soc = c.get("social") or {}
+    tags = norm_tags(soc.get("hashtags"))
+    a, b = offset + c["start"], offset + c["end"]
+    m = {"file": f"clip_{i:03d}.mp4", "rank": i, "title": c["title"], "hook": soc.get("hook"),
+         "description": soc.get("description"), "hashtags": tags,
+         "shorts_title": soc.get("shorts_title") or (c["title"] + " #shorts")[:100],
+         "category": soc.get("category") or (c["tags"][0] if c.get("tags") else "highlight"),
+         "moment_tags": c.get("tags"), "source_start": hms(a), "source_end": hms(b),
+         "source_start_seconds": round(a, 2), "source_end_seconds": round(b, 2),
+         "duration_seconds": qc["duration"], "resolution": f"{qc['width']}x{qc['height']}", "fps": qc["fps"],
+         "size_mb": qc["size_mb"], "ranking_score": c["score"], "why_selected": c["reason"],
+         "qc_warnings": qc["warnings"], "transcript": c["transcript"], "source_url": source_url,
+         "clipforge_clip_id": c["id"], "clipforge_project_id": c.get("project_id")}
+    return m
+
+
+def write_clip_files(folder: Path, m: dict) -> None:
+    stem = Path(m["file"]).stem
+    (folder / "metadata" / f"{stem}.json").write_text(json.dumps(m, indent=2, ensure_ascii=False), encoding="utf-8")
+    post = (f"TITLE: {m['title']}\nSHORTS TITLE: {m['shorts_title']}\nHOOK: {m['hook']}\n\n"
+            f"DESCRIPTION:\n{m['description']}\n\n{' '.join(m['hashtags'])}\n")
+    (folder / "metadata" / f"{stem}_post.txt").write_text(post, encoding="utf-8")
+
+
 def export(pid: str, args) -> dict:
     ensure_backend()
     st = load_state(pid)
@@ -384,66 +498,14 @@ def export(pid: str, args) -> dict:
     save_state(st)
     for sub in ("thumbnails", "metadata"):
         (folder / sub).mkdir(parents=True, exist_ok=True)
-    for old in folder.glob("clip_*.mp4"):  # re-export of the same project replaces the previous set
-        old.unlink()
+    # a re-export of the same project replaces the previous set completely
+    for pattern in ("clip_*.mp4", "thumbnails/clip_*", "metadata/clip_*", "metadata/contact_sheets/clip_*"):
+        for old in folder.glob(pattern):
+            old.unlink()
     log(f"Exporting {len(clips)} clips (1080x1920 H.264/AAC, NVENC, 3 parallel) -> {folder}")
 
-    opts = {"resolution": "1080", "aspect": "9:16", "quality": args.quality, "encoder": "auto",
-            "burn_subtitles": True, "normalize_audio": True}
-    jobs_by_id: dict[str, tuple[int, dict]] = {}
-    for i, c in enumerate(clips, 1):
-        _, j = api("POST", f"/clips/{c['id']}/export",
-                   {"options": {**opts, "filename": f"clip_{i:03d}"}, "keep_both": True})
-        jobs_by_id[j["id"]] = (i, c)
-
-    results: dict[int, dict] = {}
-    pool = cf.ThreadPoolExecutor(max_workers=3)
-    pending_qc: dict[cf.Future, tuple[int, dict, dict]] = {}
-    retried: set[str] = set()
-    waiting = dict(jobs_by_id)
-    last_log = 0.0
-    while waiting or pending_qc:
-        for jid in list(waiting):
-            _, j = api("GET", f"/jobs/{jid}")
-            if j["status"] not in FINAL:
-                continue
-            i, c = waiting.pop(jid)
-            if j["status"] == "completed":
-                path = Path(j["result"]["path"])
-                fut = pool.submit(qc_clip, path, c["duration"], folder / "metadata" / "contact_sheets" / f"clip_{i:03d}.jpg")
-                pending_qc[fut] = (i, c, j)
-            elif c["id"] not in retried:
-                retried.add(c["id"])
-                log(f"clip_{i:03d} export {j['status']}: {(j.get('error') or '').splitlines()[0][:160]} - retrying on CPU")
-                _, j2 = api("POST", f"/clips/{c['id']}/export",
-                            {"options": {**opts, "encoder": "libx264", "filename": f"clip_{i:03d}"}, "keep_both": True})
-                waiting[j2["id"]] = (i, c)
-            else:
-                results[i] = {"clip": c, "qc": {"ok": False, "issues": [f"export {j['status']}"], "warnings": []}}
-        for fut in [f for f in pending_qc if f.done()]:
-            i, c, j = pending_qc.pop(fut)
-            qc = fut.result()
-            src = Path(j["result"]["path"])
-            if not qc["ok"] and c["id"] not in retried:
-                retried.add(c["id"])
-                log(f"clip_{i:03d} failed QC ({'; '.join(qc['issues'])}) - re-exporting on CPU")
-                _, j2 = api("POST", f"/clips/{c['id']}/export",
-                            {"options": {**opts, "encoder": "libx264", "filename": f"clip_{i:03d}"}, "keep_both": True})
-                waiting[j2["id"]] = (i, c)
-                continue
-            results[i] = {"clip": c, "qc": qc, "export_path": str(src)}
-            if qc["ok"]:
-                link_or_copy(src, folder / f"clip_{i:03d}.mp4")
-                peak_rel = min(max(1.0, qc["duration"] * 0.3), qc["duration"] - 0.5)
-                make_thumb(src, peak_rel, folder / "thumbnails" / f"clip_{i:03d}.jpg")
-                log(f"clip_{i:03d} ready ({qc['duration']:.0f}s, {qc['size_mb']} MB) - {c['title'][:70]}")
-            else:
-                log(f"clip_{i:03d} REJECTED by QC: {'; '.join(qc['issues'])}")
-        if time.time() - last_log > 20 and waiting:
-            log(f"... {len(results)}/{len(clips)} done, {len(waiting)} rendering/queued")
-            last_log = time.time()
-        time.sleep(1.0)
-    pool.shutdown()
+    opts = export_options(args.quality)
+    results = render_and_check(list(enumerate(clips, 1)), folder, opts)
 
     st["export_seconds"] = round(time.time() - t_export, 1)
     st["total_seconds"] = round(time.time() - st["started_at"], 1)
@@ -456,27 +518,11 @@ def write_outputs(p: dict, folder: Path, results: dict[int, dict], st: dict) -> 
     bad = {i: r for i, r in sorted(results.items()) if not r["qc"]["ok"]}
     # renumber nothing: clip numbers stay tied to rank so metadata and files always match
     all_meta = []
+    src_url = st.get("source") if not Path(str(st.get("source", ""))).is_file() else None
     for i, r in good.items():
-        c, qc = r["clip"], r["qc"]
-        soc = c.get("social") or {}
-        tags = norm_tags(soc.get("hashtags"))
-        category = soc.get("category") or (c["tags"][0] if c.get("tags") else "highlight")
-        m = {"file": f"clip_{i:03d}.mp4", "rank": i, "title": c["title"], "hook": soc.get("hook"),
-             "description": soc.get("description"), "hashtags": tags,
-             "shorts_title": soc.get("shorts_title") or (c["title"] + " #shorts")[:100],
-             "category": category, "moment_tags": c.get("tags"),
-             "source_start": hms(c["start"]), "source_end": hms(c["end"]),
-             "source_start_seconds": c["start"], "source_end_seconds": c["end"],
-             "duration_seconds": qc["duration"], "resolution": f"{qc['width']}x{qc['height']}", "fps": qc["fps"],
-             "size_mb": qc["size_mb"], "ranking_score": c["score"], "why_selected": c["reason"],
-             "qc_warnings": qc["warnings"], "transcript": c["transcript"],
-             "source_url": st.get("source") if not Path(str(st.get("source", ""))).is_file() else None}
+        m = clip_record(i, r["clip"], r["qc"], 0.0, src_url)
         all_meta.append(m)
-        (folder / "metadata" / f"clip_{i:03d}.json").write_text(json.dumps(m, indent=2, ensure_ascii=False),
-                                                                encoding="utf-8")
-        post = (f"TITLE: {m['title']}\nSHORTS TITLE: {m['shorts_title']}\nHOOK: {m['hook']}\n\n"
-                f"DESCRIPTION:\n{m['description']}\n\n{' '.join(tags)}\n")
-        (folder / "metadata" / f"clip_{i:03d}_post.txt").write_text(post, encoding="utf-8")
+        write_clip_files(folder, m)
     (folder / "metadata" / "all_clips.json").write_text(json.dumps(all_meta, indent=2, ensure_ascii=False),
                                                         encoding="utf-8")
     an = p.get("analysis") or {}

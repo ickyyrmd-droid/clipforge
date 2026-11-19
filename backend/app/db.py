@@ -10,7 +10,8 @@ import sqlite3
 import threading
 import time
 import uuid
-from typing import Any, Iterable
+from collections.abc import Iterable
+from typing import Any
 
 from .config import DB_PATH
 

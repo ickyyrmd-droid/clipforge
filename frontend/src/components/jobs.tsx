@@ -5,7 +5,7 @@ import { useState } from "react";
 import { ChevronDown, RotateCcw, Square, Trash2, Download, Check, Circle } from "lucide-react";
 import { api, mediaUrl, isActive, type Job } from "@/lib/api";
 import { fmtAgo, fmtDuration, PIPELINE_STAGES, STATUS_LABEL } from "@/lib/format";
-import { useApi } from "@/lib/hooks";
+import { useApi, useNow } from "@/lib/hooks";
 import { Button, Progress, StatusBadge, Spinner, ErrorNote } from "./ui";
 import { useFeedback } from "./feedback";
 
@@ -75,7 +75,8 @@ export function JobActions({ job, onChange }: { job: Job; onChange?: () => void 
 export function JobRow({ job, onChange, showProjectLink = true }: { job: Job; onChange?: () => void; showProjectLink?: boolean }) {
   const [open, setOpen] = useState(job.status === "failed");
   const active = isActive(job.status);
-  const elapsed = job.started_at ? (job.finished_at ?? Date.now() / 1000) - job.started_at : null;
+  const now = useNow(active);
+  const elapsed = job.started_at ? (job.finished_at ?? now) - job.started_at : null;
   return (
     <div className="rounded-lg border border-ink-800 bg-ink-900">
       <div className="flex items-center gap-4 px-4 py-3">

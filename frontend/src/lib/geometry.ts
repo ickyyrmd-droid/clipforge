@@ -64,18 +64,22 @@ export function drawFrame(
     cx = center[0];
     cy = zoom > 1.01 ? center[1] + 0.08 : edit.offset_y;
   }
-  const draw = (r: PxRect, dx: number, dy: number, dw: number, dh: number) =>
-    ctx.drawImage(video, r.x, r.y, r.w, r.h, dx, dy, dw, dh);
+  const draw = (r: PxRect, dx: number, dy: number, dw: number, dh: number, src: CanvasImageSource = video) =>
+    ctx.drawImage(src, r.x, r.y, r.w, r.h, dx, dy, dw, dh);
+
+  // Gameplay source for cam layouts: the frame with the original facecam erased (mirrors FFmpeg delogo).
+  const camLayout = (edit.layout === "split" || edit.layout === "facecam_overlay") && fc;
+  const game: CanvasImageSource = camLayout && edit.hide_cam_in_gameplay !== false ? gameplaySource(video, fc!) : video;
 
   /** Whole source contained in a panel over a blurred copy (mirrors render.fit_panel). */
-  const fitPanel = (px: number, py: number, PW: number, PH: number, valign: "top" | "center" | "bottom") => {
+  const fitPanel = (px: number, py: number, PW: number, PH: number, valign: "top" | "center" | "bottom", src: CanvasImageSource = video) => {
     ctx.save();
     ctx.beginPath();
     ctx.rect(px, py, PW, PH);
     ctx.clip();
     const s = Math.max(PW / sw, PH / sh);
     ctx.filter = `blur(${Math.max(4, Math.round(PW / 28))}px) brightness(0.85)`;
-    ctx.drawImage(video, px + (PW - sw * s) / 2, py + (PH - sh * s) / 2, sw * s, sh * s);
+    ctx.drawImage(src, px + (PW - sw * s) / 2, py + (PH - sh * s) / 2, sw * s, sh * s);
     ctx.filter = "none";
     const z = Math.max(1, zoom);
     const k = Math.min((PW * z) / sw, (PH * z) / sh);
@@ -84,7 +88,7 @@ export function drawFrame(
     const offX = (fw - vw) * edit.offset_x;
     const dx = px + (PW - vw) / 2;
     const dy = valign === "top" ? py : valign === "bottom" ? py + PH - vh : py + (PH - vh) / 2;
-    ctx.drawImage(video, offX / k, ((fh - vh) / 2) / k, vw / k, vh / k, dx, dy, vw, vh);
+    ctx.drawImage(src, offX / k, ((fh - vh) / 2) / k, vw / k, vh / k, dx, dy, vw, vh);
     ctx.restore();
   };
 
@@ -103,16 +107,16 @@ export function drawFrame(
     const cam = regionCrop(sw, sh, fc, W / fh);
     const top = edit.facecam_position !== "bottom";
     draw(cam, 0, top ? 0 : gh, W, fh);
-    if (fit) fitPanel(0, top ? fh : 0, W, gh, top ? "top" : "bottom");
-    else draw(cropRect(sw, sh, W / gh, zoom, cx, cy), 0, top ? fh : 0, W, gh);
+    if (fit) fitPanel(0, top ? fh : 0, W, gh, top ? "top" : "bottom", game);
+    else draw(cropRect(sw, sh, W / gh, zoom, cx, cy), 0, top ? fh : 0, W, gh, game);
     return;
   }
   if (layout === "facecam_overlay" && fc) {
-    if (fit) fitPanel(0, 0, W, H, "center");
-    else draw(cropRect(sw, sh, W / H, zoom, cx, cy), 0, 0, W, H);
+    if (fit) fitPanel(0, 0, W, H, "center", game);
+    else draw(cropRect(sw, sh, W / H, zoom, cx, cy), 0, 0, W, H, game);
     const cam = regionCrop(sw, sh, fc, (fc.w * sw) / Math.max(1, fc.h * sh));
     const b = Math.max(2, W / 270);
-    const cw = W * edit.facecam_size;
+    const cw = Math.min(W, H) * edit.facecam_size * (W <= H ? 1 : 0.9);
     const ch = (cw * cam.h) / cam.w;
     const pos = edit.facecam_position === "top" ? "top-left" : edit.facecam_position === "bottom" ? "bottom-left" : edit.facecam_position;
     const px = pos.includes("left") ? W * safe.left : W - cw - 2 * b - W * safe.right;
@@ -123,6 +127,31 @@ export function drawFrame(
     return;
   }
   draw(cropRect(sw, sh, W / H, zoom, cx, cy), 0, 0, W, H);
+}
+
+let _gameCanvas: HTMLCanvasElement | null = null;
+
+/** Copy of the current video frame with the facecam rectangle filled by a heavy blur of its
+ *  surroundings — a close visual stand-in for FFmpeg's delogo used in the export. */
+function gameplaySource(video: HTMLVideoElement, fc: { x: number; y: number; w: number; h: number }): HTMLCanvasElement {
+  const sw = video.videoWidth, sh = video.videoHeight;
+  if (!_gameCanvas) _gameCanvas = document.createElement("canvas");
+  const c = _gameCanvas;
+  if (c.width !== sw || c.height !== sh) { c.width = sw; c.height = sh; }
+  const g = c.getContext("2d")!;
+  g.filter = "none";
+  g.drawImage(video, 0, 0);
+  const x = fc.x * sw, y = fc.y * sh, w = fc.w * sw, h = fc.h * sh;
+  const m = Math.max(w, h) * 0.35;
+  g.save();
+  g.beginPath();
+  g.rect(x, y, w, h);
+  g.clip();
+  g.filter = `blur(${Math.round(Math.max(w, h) / 5)}px)`;
+  // stretch the border ring over the hole, then blur it — approximates delogo's edge interpolation
+  g.drawImage(video, Math.max(0, x - m), Math.max(0, y - m), Math.min(sw, w + 2 * m), Math.min(sh, h + 2 * m), x - m * 0.2, y - m * 0.2, w + m * 0.4, h + m * 0.4);
+  g.restore();
+  return c;
 }
 
 /** Platform UI zones (must match reframe.SAFE_AREAS in the backend). */

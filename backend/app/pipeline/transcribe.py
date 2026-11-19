@@ -13,8 +13,9 @@ import json
 import threading
 import time
 import wave
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import numpy as np
 
@@ -53,10 +54,10 @@ def _load(model: str, device: str, compute: str, allow_download: bool, log: Call
     try:
         return WhisperModel(model, device=device, compute_type=compute, download_root=str(MODELS_DIR),
                             local_files_only=True)
-    except Exception:  # noqa: BLE001 - not cached yet
+    except Exception as err:  # noqa: BLE001 - not cached yet
         if not allow_download:
             raise RuntimeError(f"Whisper model '{model}' is not downloaded and model downloads are disabled "
-                               "in Settings → Privacy.")
+                               "in Settings → Privacy.") from err
         log(f"Downloading Whisper model '{model}' (~{MODEL_SIZES_MB.get(model, '?')} MB, first run only) "
             "from Hugging Face…")
         return WhisperModel(model, device=device, compute_type=compute, download_root=str(MODELS_DIR))

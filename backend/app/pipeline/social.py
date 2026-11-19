@@ -50,6 +50,22 @@ def _hashtag(w: str) -> str:
     return "#" + re.sub(r"[^a-z0-9]", "", w.lower())
 
 
+_INTRO = re.compile(
+    r"^(?:(?:hi|hello|hey)(?: there| guys| everyone)?[,!.]?\s+)?(?:(?:my name is|my name's|i'm|i am)\s+[\w'-]+"
+    r"(?:\s+[\w'-]+)?[,.]?\s*)?(?:and\s+)?(?:my question is|i want to ask|i wanted to ask|i was wondering)[,:]?\s*",
+    re.I)
+_GREETING = re.compile(r"^(?:hi|hello|hey|so|okay|ok|well|yeah)[,!.]?\s+(?:\w+[,!.]\s+)?", re.I)
+
+
+def _strip_intro(s: str) -> str:
+    """Drop self-introductions/greetings so titles start at the actual question or statement."""
+    out = _INTRO.sub("", s.strip())
+    if out == s.strip():
+        out = _GREETING.sub("", out) if len(out.split()) > 6 else out
+    out = out.strip(" ,")
+    return (out[:1].upper() + out[1:]) if out else ""
+
+
 def _gta_tags(text: str) -> list[str]:
     low = text.lower()
     if not re.search(r"\bgta\b|grand theft", low):
@@ -63,7 +79,7 @@ def _gta_tags(text: str) -> list[str]:
 
 def generate(text: str, tags: list[str], style: str, gaming: bool, project_name: str,
              idf: dict[str, float] | None = None, avoid_titles: set[str] | None = None) -> dict:
-    sents = sentences(text)
+    sents = [s for s in (_strip_intro(x) for x in sentences(text)) if s]
     avoid = {t.lower() for t in (avoid_titles or set())}
     if sents:
         # Best title line: short, contains a hook/question/surprise, near the start.

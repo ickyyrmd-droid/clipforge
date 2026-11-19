@@ -6,7 +6,9 @@ import { api } from "./api";
 export function useApi<T>(path: string | null, intervalMs?: number | ((data: T | null) => number | undefined)) {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState<boolean>(!!path);
+  // `loading` is derived: true until a response (or error) for the *current* path has arrived.
+  const [settledPath, setSettledPath] = useState<string | null>(null);
+  const loading = !!path && settledPath !== path;
   const dataRef = useRef<T | null>(null);
   const tick = useRef(0);
 
@@ -23,14 +25,15 @@ export function useApi<T>(path: string | null, intervalMs?: number | ((data: T |
       if (my !== tick.current) return;
       setError((e as Error).message);
     } finally {
-      if (my === tick.current) setLoading(false);
+      if (my === tick.current) setSettledPath(path);
     }
   }, [path]);
 
   useEffect(() => {
     if (!path) return;
-    setLoading(true);
-    load();
+    // deferred (and cancelled on cleanup) so Strict Mode's double effect doesn't fire two requests
+    const t = setTimeout(load, 0);
+    return () => clearTimeout(t);
   }, [path, load]);
 
   useEffect(() => {
@@ -56,6 +59,17 @@ export function useApi<T>(path: string | null, intervalMs?: number | ((data: T |
   }, [path, intervalMs, load]);
 
   return { data, error, loading, reload: load, setData };
+}
+
+/** Current time in seconds, re-rendering every `ms` while `active` (keeps render pure). */
+export function useNow(active: boolean, ms = 1000): number {
+  const [now, setNow] = useState(() => Date.now() / 1000);
+  useEffect(() => {
+    if (!active) return;
+    const id = setInterval(() => setNow(Date.now() / 1000), ms);
+    return () => clearInterval(id);
+  }, [active, ms]);
+  return now;
 }
 
 export function useDebounced<T>(value: T, ms: number): T {

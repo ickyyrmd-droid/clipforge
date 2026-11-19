@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { api, type CaptionPage } from "@/lib/api";
 import { clamp, fmtTime } from "@/lib/format";
 
@@ -15,59 +15,54 @@ interface Props {
 }
 
 export function Timeline({ projectId, duration, start, end, time, pages, onSeek, onRange }: Props) {
-  const ref = useRef<HTMLDivElement>(null);
-  const [win, setWin] = useState<[number, number]>(() => windowFor(start, end, duration));
   const [wave, setWave] = useState<number[]>([]);
-  const drag = useRef<null | { kind: "start" | "end" | "seek"; }>(null);
-
-  // Re-frame the visible window only when the clip range leaves it.
-  useEffect(() => {
-    if (drag.current) return;
-    const nearStart = start < win[0] + 1 && win[0] > 0;
-    const nearEnd = end > win[1] - 1 && win[1] < duration;
-    const tooWide = end - start < (win[1] - win[0]) * 0.25;
-    if (nearStart || nearEnd || tooWide || start < win[0] || end > win[1]) {
-      const next = windowFor(start, end, duration);
-      // only update when it actually changes, otherwise this effect would loop forever
-      if (Math.abs(next[0] - win[0]) > 0.01 || Math.abs(next[1] - win[1]) > 0.01) setWin(next);
-    }
-  }, [start, end, duration, win]);
+  const [drag, setDrag] = useState<null | "start" | "end" | "seek">(null);
+  // While a handle is dragged the visible window stays put; otherwise it follows the clip range.
+  const [frozen, setFrozen] = useState<[number, number] | null>(null);
+  const live = windowFor(start, end, duration);
+  const w0 = frozen ? frozen[0] : live[0];
+  const w1 = frozen ? frozen[1] : live[1];
+  const win: [number, number] = [w0, w1];
 
   useEffect(() => {
     let off = false;
-    api.get<{ values: number[] }>(`/projects/${projectId}/waveform?start=${win[0]}&end=${win[1]}&points=320`)
+    api.get<{ values: number[] }>(`/projects/${projectId}/waveform?start=${w0}&end=${w1}&points=320`)
       .then((r) => !off && setWave(r.values))
       .catch(() => {});
     return () => { off = true; };
-  }, [projectId, win]);
+  }, [projectId, w0, w1]);
 
-  const span = win[1] - win[0];
-  const pct = (t: number) => ((t - win[0]) / span) * 100;
-  const tAt = (clientX: number) => {
-    const r = ref.current!.getBoundingClientRect();
-    return clamp(win[0] + ((clientX - r.left) / r.width) * span, 0, duration);
+  const span = w1 - w0;
+  const pct = (t: number) => ((t - w0) / span) * 100;
+  /** Time under the pointer, measured against the track element (not a ref read during render). */
+  const tAt = (e: React.PointerEvent) => {
+    const track = (e.currentTarget as HTMLElement).closest("[data-track]") as HTMLElement;
+    const r = track.getBoundingClientRect();
+    return clamp(w0 + ((e.clientX - r.left) / r.width) * span, 0, duration);
   };
 
   const onDown = (kind: "start" | "end" | "seek") => (e: React.PointerEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    drag.current = { kind };
+    setDrag(kind);
+    setFrozen([w0, w1]);
     (e.target as HTMLElement).setPointerCapture(e.pointerId);
-    if (kind === "seek") onSeek(tAt(e.clientX));
+    if (kind === "seek") onSeek(tAt(e));
   };
   const onMove = (e: React.PointerEvent) => {
-    if (!drag.current) return;
-    const t = tAt(e.clientX);
-    if (drag.current.kind === "seek") onSeek(t);
-    else if (drag.current.kind === "start") onRange(Math.min(t, end - 1), end, false);
+    if (!drag) return;
+    const t = tAt(e);
+    if (drag === "seek") onSeek(t);
+    else if (drag === "start") onRange(Math.min(t, end - 1), end, false);
     else onRange(start, Math.max(t, start + 1), false);
   };
   const onUp = (e: React.PointerEvent) => {
-    if (!drag.current) return;
-    const kind = drag.current.kind;
-    drag.current = null;
+    if (!drag) return;
+    const kind = drag;
+    setDrag(null);
+    setFrozen(null);
     if (kind !== "seek") {
-      const t = tAt(e.clientX);
+      const t = tAt(e);
       if (kind === "start") onRange(Math.min(t, end - 1), end, true);
       else onRange(start, Math.max(t, start + 1), true);
     }
@@ -81,7 +76,7 @@ export function Timeline({ projectId, duration, start, end, time, pages, onSeek,
   return (
     <div className="select-none">
       <div
-        ref={ref}
+        data-track
         className="relative h-[92px] cursor-text overflow-hidden rounded-lg border border-ink-800 bg-ink-925"
         onPointerDown={onDown("seek")}
         onPointerMove={onMove}

@@ -6,15 +6,15 @@ Frames are piped from FFmpeg at low resolution / low frame rate, so even an
 from __future__ import annotations
 
 import subprocess
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Callable, Iterator
 
 import cv2
 import numpy as np
 
+from ..jobs import JobContext
 from . import faces
 from .media import NO_WINDOW, ffmpeg
-from ..jobs import JobContext
 
 
 def frame_size(src_w: int, src_h: int, width: int) -> tuple[int, int]:
@@ -64,7 +64,8 @@ def scene_motion(src: Path, info: dict, ctx: JobContext, on_progress: Callable[[
     """Frame-difference based scene cut + motion intensity at 2 Hz."""
     duration = info["duration"] or 1
     fps = 2.0
-    keyframes_only = duration > 3 * 3600  # very long streams: keyframe decode is ~10x faster
+    # very long streams (and chunks of a livestream): keyframe-only decode is 10-100x faster
+    keyframes_only = bool(info.get("keyframes_only")) or duration > 3 * 3600
     diffs: list[float] = []
     bright: list[float] = []
     prev = None
@@ -151,7 +152,7 @@ def face_survey(src: Path, info: dict, ctx: JobContext, samples: int = 40,
         cx, cy = f["x"] + f["w"] / 2, f["y"] + f["h"] / 2
         grid.setdefault((int(cx * 8), int(cy * 8)), []).append(f)
     clusters = []
-    for key, fs in grid.items():
+    for key in grid:
         # merge neighbours
         group = [g for k, v in grid.items() if abs(k[0] - key[0]) <= 1 and abs(k[1] - key[1]) <= 1 for g in v]
         frames_hit = len(group) / n

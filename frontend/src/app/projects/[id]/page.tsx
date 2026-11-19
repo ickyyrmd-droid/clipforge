@@ -23,8 +23,8 @@ type Filter = "all" | "suggested" | "selected" | "rejected";
 
 function SegmentPreview({ clip, projectId, onClose }: { clip: Clip | null; projectId: string; onClose: () => void }) {
   const ref = useRef<HTMLVideoElement>(null);
-  const [tab, setTab] = useState<"vertical" | "source">("vertical");
-  useEffect(() => { setTab(clip?.has_preview ? "vertical" : "source"); }, [clip]);
+  // remounted per clip (see `key` at the call site), so the initial tab is chosen from the clip itself
+  const [tab, setTab] = useState<"vertical" | "source">(clip?.has_preview ? "vertical" : "source");
   useEffect(() => {
     const v = ref.current;
     if (!v || !clip || tab !== "source") return;
@@ -406,7 +406,7 @@ export default function ProjectPage() {
         </div>
       )}
 
-      <SegmentPreview clip={preview} projectId={p.id} onClose={() => setPreview(null)} />
+      <SegmentPreview key={preview?.id ?? "none"} clip={preview} projectId={p.id} onClose={() => setPreview(null)} />
       {manualOpen && <ManualClip project={p} open={manualOpen} onClose={() => setManualOpen(false)} onCreated={() => { reload(); toast("Clip created"); }} />}
 
       <Modal open={reprocessOpen} onClose={() => setReprocessOpen(false)} title="Reprocess project" width={720}

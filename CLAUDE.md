@@ -29,6 +29,23 @@ Python: `backend/.venv/Scripts/python.exe -I` (system `python` is not installed)
 
 `run` = analyze + export without the review step (local titles only).
 
+## In-app Autopilot (what the user uses directly)
+Dashboard / New Project / Autopilot page: paste a link or file path -> "Make clips". Backend
+`app/autopilot.py` + `/api/autopilot*` spawns `scripts/autoclip.py run` detached (switches to liveclip for
+live streams); runs, logs in `data/autopilot/`. To start a run on the user's behalf, POST
+`/api/autopilot {"source": "<url>"}` so it shows in the UI and survives the Claude session.
+
+## Livestreams that are still running
+`autoclip.py` detects a live stream and switches to live mode automatically; or run directly (background):
+`backend/.venv/Scripts/python.exe -I scripts/liveclip.py "<url>" [--backfill all|none|<minutes>]`
+- Fetches the stream by 2-s segment number (YouTube keeps them from the stream start), in 15-min chunks
+  with 60 s overlap: backfills what already aired, then each new chunk as soon as it has aired. Each chunk
+  is a ClipForge project; clips go into ONE folder per stream, numbered continuously, stream timestamps,
+  `youtu.be/<id>?t=` links. Ends by itself when the stream ends. Rerun the same command to resume.
+- State: `data/live/<video_id>/state.json` (clips list with `clipforge_clip_id`), chunk files alongside.
+- Titles aren't burned into video, so review them anytime without re-rendering:
+  `liveclip.py retitle <video_id> edits.json` with `[{"file": "clip_007.mp4", "title": "...", "hook": "...", "hashtags": [...]}, {"num": 9, "reject": true}]`
+
 ## App facts
 - Restart: `scripts\stop.ps1` then `scripts\start.ps1 -NoBrowser` (backend has no autoreload).
 - Refused by design: live-in-progress, DRM, private/members-only, playlists. Diagnose with

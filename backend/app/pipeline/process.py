@@ -10,10 +10,10 @@ from pathlib import Path
 
 import numpy as np
 
-from . import audio_analysis, importer, llm, media, moments, render, social, transcribe, visual_analysis
 from .. import db, settings_store
 from ..config import EXPORTS_DIR, clip_dir, project_dir
 from ..jobs import Cancelled, JobContext, enqueue, handler, on_end
+from . import audio_analysis, importer, llm, media, moments, render, social, transcribe, visual_analysis
 
 # Overall progress budget per stage (start, end)
 P = {"import": (0.0, 0.12), "audio": (0.12, 0.2), "transcribe": (0.2, 0.75), "analyze": (0.75, 0.84),
@@ -122,7 +122,7 @@ def process_project(ctx: JobContext, job: dict) -> dict:
         try:
             if not vnpz.exists():
                 bg["label"] = "scene & motion analysis"
-                v = visual_analysis.scene_motion(src_path, info, ctx, lambda f: bg.__setitem__("progress", 0.6 * f))
+                v = visual_analysis.scene_motion(src_path, {**info, "keyframes_only": bool(project["settings"].get("fast_visual"))}, ctx, lambda f: bg.__setitem__("progress", 0.6 * f))
                 visual_analysis.save(vnpz, v)
             if not fjson.exists():
                 bg["label"] = "face & facecam survey"

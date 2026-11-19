@@ -10,7 +10,8 @@ import subprocess
 import threading
 import time
 import traceback
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from . import db
 
@@ -22,7 +23,7 @@ LANES = {"process": "analysis", "render": "render", "zip": "render", "previews":
 LANE_WORKERS = {"analysis": 1, "render": 3, "preview": 1}
 _claim_lock = threading.Lock()
 
-_handlers: dict[str, Callable[["JobContext", dict], dict | None]] = {}
+_handlers: dict[str, Callable[[JobContext, dict], dict | None]] = {}
 _cancel_flags: dict[str, threading.Event] = {}
 _procs: dict[str, list[subprocess.Popen]] = {}
 _wake = {lane: threading.Event() for lane in set(LANES.values())}

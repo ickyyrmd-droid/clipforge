@@ -11,6 +11,8 @@ import { api, API_URL, type Options, type Project, type ProjectSettings } from "
 import { useApi } from "@/lib/hooks";
 import { fmtBytes, fmtDuration } from "@/lib/format";
 import { useFeedback } from "@/components/feedback";
+import { AutopilotStart } from "@/components/autopilot-start";
+import { ModeCompare } from "@/components/mode-compare";
 
 type Method = "url" | "upload" | "live";
 interface UrlMeta { url: string; title: string; duration: number | null; thumbnail: string | null; uploader: string | null; source: string; was_live: boolean; max_height: number | null }
@@ -157,6 +159,9 @@ export default function NewProject() {
   return (
     <Page>
       <PageHeader title="New project" subtitle="Import a video, tell ClipForge what you want, and let it find the clips." />
+      <div className="mb-3"><AutopilotStart /></div>
+      <div className="mb-6"><ModeCompare /></div>
+      <div className="mb-3 text-[13px] font-medium text-ink-300">New Project: set everything up yourself and review the clips before exporting</div>
       <div className="grid gap-6 lg:grid-cols-[1fr_340px]">
         <div className="space-y-6">
           {/* Step 1 */}
@@ -196,6 +201,10 @@ export default function NewProject() {
                     <Button onClick={checkUrl} loading={checking} disabled={!url.trim()}>Check link</Button>
                   </div>
                   {urlErr && <ErrorNote>{urlErr}</ErrorNote>}
+                  {urlErr && /live or upcoming/i.test(urlErr) && (
+                    <p className="flex items-center gap-1.5 text-[12.5px] text-ink-300"><Radio className="h-3.5 w-3.5 text-bad" />
+                      This stream is still live. Paste the same link into <b>Autopilot</b> above to clip it while it streams.</p>
+                  )}
                   {urlMeta && (
                     <div className="flex gap-4 rounded-lg border border-ink-800 bg-ink-925 p-3 animate-in">
                       {urlMeta.thumbnail && (

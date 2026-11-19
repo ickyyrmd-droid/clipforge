@@ -16,9 +16,9 @@ from typing import Any
 import cv2
 import numpy as np
 
+from ..jobs import JobContext
 from . import faces
 from .visual_analysis import read_frames
-from ..jobs import JobContext
 
 ASPECTS = {"9:16": 9 / 16, "1:1": 1.0, "16:9": 16 / 9}
 
@@ -59,6 +59,7 @@ DEFAULT_EDIT: dict[str, Any] = {
     "split_ratio": 0.4,
     "facecam_size": 0.42,
     "gameplay_fit": "fill",      # split/overlay: fill = crop gameplay to the panel, fit = whole gameplay + blur fill
+    "hide_cam_in_gameplay": True,  # split/overlay: erase the original facecam from the gameplay picture
     "caption_style": None,       # overrides project caption style when set
 }
 
