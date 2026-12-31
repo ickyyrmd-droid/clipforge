@@ -19,7 +19,7 @@ from pathlib import Path
 from .. import db, hardware
 from ..config import EXPORTS_DIR, TMP_DIR, clip_dir, project_dir
 from ..jobs import JobContext
-from . import captions, reframe
+from . import audio_analysis, captions, punch, reframe
 from .media import FFmpegError, detect_active_area, probe, run_ffmpeg
 
 QUALITY = {
@@ -214,10 +214,17 @@ def unique_path(path: Path) -> Path:
         k += 1
 
 
-def preview_signature(clip: dict, project: dict) -> str:
+def _punch_part(clip: dict, project: dict, ps: dict | None) -> list:
+    """Punch settings that affect the picture; empty when off so old previews stay valid."""
+    edit = merged_edit(clip, project)
+    ps = ps or punch.settings(edit)
+    return [ps] if ps["enabled"] and edit.get("layout") == "crop" else []
+
+
+def preview_signature(clip: dict, project: dict, ps: dict | None = None) -> str:
     """Identifies everything that changes how a clip looks — used to detect stale previews."""
     raw = json.dumps([merged_edit(clip, project), caption_style(clip, project), round(clip["start"], 2),
-                      round(clip["end"], 2), bool(clip.get("words")), len(clip.get("words") or [])],
+                      round(clip["end"], 2), bool(clip.get("words")), len(clip.get("words") or [])] + _punch_part(clip, project, ps),
                      sort_keys=True, default=str)
     return hashlib.md5(raw.encode()).hexdigest()[:12]
 
@@ -338,6 +345,23 @@ def render_clip(ctx: JobContext, project: dict, clip: dict, opts: dict, preview:
 
     # 3) encode
     graph = build_graph(info, edit, W, H, dur, track, work, subs)
+    warnings: list[str] = []
+    ps = punch.settings(edit, warnings)
+    for message in warnings:
+        ctx.log(message)
+    if ps["enabled"] and edit.get("layout") == "crop":
+        if not project_words and words_path.exists():
+            tr = json.loads(words_path.read_text(encoding="utf-8"))
+            project_words = [w for s in tr.get("segments", []) for w in s.get("words", [])]
+        anpz = project_dir(project["id"]) / "audio.npz"
+        excite = audio_analysis.load(anpz)["excite"] if anpz.exists() else None
+        times = punch.find(clip_words(clip, project_words), start, end, excite, ps)
+        # zoom the picture only: insert before the captions so text stays still
+        mark = ",setsar=1,format=yuv420p"
+        head, sep, rest = graph.rpartition(mark)
+        if sep:
+            graph = head + punch.filters(times, W, H, ps) + sep + rest
+        ctx.log(f"Smart punch-in: {len(times)} zoom(s)")
     if pre:
         graph = pre + graph.replace("[0:v]", "[src]")
     encoder = hardware.best_encoder(opts.get("encoder", "auto"))
@@ -394,7 +418,7 @@ def render_clip(ctx: JobContext, project: dict, clip: dict, opts: dict, preview:
     ctx.log(f"Verified output: {meta['width']}×{meta['height']} {meta['vcodec']}/{meta['acodec']} "
             f"{(meta['fps'] or 0):.2f} fps, {meta['duration']:.1f}s")
     if preview:
-        (cdir / "preview.json").write_text(json.dumps({"sig": preview_signature(clip, project), "width": W,
+        (cdir / "preview.json").write_text(json.dumps({"sig": preview_signature(clip, project, ps), "width": W,
                                                        "height": H, "aspect": edit["aspect"]}))
     else:
         exp_id = db.new_id()
