@@ -71,21 +71,55 @@ def api(method: str, path: str, body: dict | None = None, timeout: float = 600, 
 
 
 def ensure_backend() -> None:
+    """Reuse the local API or start it with the current Python environment on any OS."""
     try:
         api("GET", "/health", timeout=3)
         return
     except Exception:  # noqa: BLE001
         pass
+
     log("ClipForge backend not running - starting it")
-    subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-                    str(ROOT / "scripts" / "start.ps1"), "-NoBrowser"], cwd=ROOT, timeout=900)
+    if os.name == "nt":
+        # The Windows launcher also prepares the frontend and performs first-run setup.
+        subprocess.Popen(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+             str(ROOT / "scripts" / "start.ps1"), "-NoBrowser"],
+            cwd=ROOT,
+            creationflags=NO_WINDOW,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    else:
+        # CLI/Claude Code environments do not need the browser UI. Start the API directly
+        # with the same interpreter that is running this script (normally backend/.venv/bin/python).
+        backend_log = ROOT / "data" / "autoclip" / "backend-start.log"
+        backend_log.parent.mkdir(parents=True, exist_ok=True)
+        log_handle = backend_log.open("a", encoding="utf-8")
+        subprocess.Popen(
+            [sys.executable, str(ROOT / "backend" / "run.py")],
+            cwd=ROOT / "backend",
+            stdin=subprocess.DEVNULL,
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        log_handle.close()
+
     for _ in range(60):
         try:
             api("GET", "/health", timeout=3)
+            log("ClipForge backend is ready")
             return
         except Exception:  # noqa: BLE001
             time.sleep(2)
-    raise SystemExit("Could not start the ClipForge backend (see the 'ClipForge API' window).")
+
+    detail = ""
+    if os.name != "nt":
+        try:
+            detail = "\\nBackend log: " + "\\n".join(backend_log.read_text(encoding="utf-8").splitlines()[-12:])
+        except OSError:
+            pass
+    raise SystemExit("Could not start the ClipForge backend." + detail)
 
 
 # ---------------------------------------------------------------------------------- helpers
