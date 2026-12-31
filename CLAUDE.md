@@ -1,53 +1,41 @@
-# ClipForge Studio — Claude operating instructions
+# ClipForge Studio — Claude project instructions
 
-The user only pastes a YouTube/VOD URL or a video file path. Claude does everything else through the
-running ClipForge Studio app (UI http://localhost:3000, API http://127.0.0.1:8000/api). Never ask the
-user to operate the app, run commands, or pick timestamps. Do not rebuild or replace the app.
+The user's intended workflow is simple: they paste a YouTube/VOD URL or provide a local video path, and Claude handles clipping, editorial review, export, and quality control. The detailed workflow is in `.claude/skills/clipforge-autoclip/SKILL.md`. Read and follow that skill whenever a user sends a video URL/path or asks to make clips.
 
-## When the user pastes a URL or a video file
+## Non-negotiable execution boundary
 
-Python: `backend/.venv/Scripts/python.exe -I` (system `python` is not installed).
+- Use the existing ClipForge pipeline in `scripts/autoclip.py`; do not build a second clipping pipeline or replace the app.
+- A GitHub-connected chat or remote sandbox is not automatically connected to the user's Windows PC, localhost API, files, or GPU. Verify actual runtime access before executing. If unavailable, say so plainly and do not claim the user's video was processed.
+- Never ask the user to manually pick timestamps or edit candidate JSON. When execution is possible, make reasonable editorial decisions from the real transcript and candidate data.
+- Never invent test results, transcripts, clips, downloads, or visual QC. Separate code tests, synthetic render tests, and real-source end-to-end tests.
+- Do not change unrelated code or Smart Punch-In settings during a normal clipping request.
 
-1. **Analyze** (run in background; it starts the backend if needed and prints progress):
-   `backend/.venv/Scripts/python.exe -I scripts/autoclip.py analyze "<url-or-path>"`
-   Auto-detects gaming vs podcast vs general, clip-count target by duration, 15–90 s clips.
-   Overrides: `--gaming/--no-gaming`, `--style`, `--count`, `--language`, `--max-height`.
-2. **Review as the editor**: read `data/autoclip/<project_id>/candidates.json` (transcripts, timestamps,
-   local titles). Write `data/autoclip/<project_id>/edits.json`:
-   `[{"id": "...", "title": "...", "hook": "...", "description": "...", "hashtags": ["#a"], "category": "funny"}, {"id": "...", "reject": true}]`
-   - Rewrite titles/hooks/descriptions/hashtags from the real transcript (curiosity, never misleading).
-   - Reject boring, repetitive, context-less or near-duplicate clips; targets are not quotas.
-   - Fix boundaries with `"start"`/`"end"` (seconds) if a sentence is cut or context is missing.
-3. **Export + QC**: `backend/.venv/Scripts/python.exe -I scripts/autoclip.py export <project_id> --edits <edits.json>`
-   Exports 1080×1920 H.264/AAC with burned animated captions (NVENC, 3 in parallel), verifies each file
-   (codec, size, duration, A/V length, full decode, black frames, silence), re-exports failures on CPU,
-   and writes `%USERPROFILE%\Videos\Clipped Videos\<Title>\clip_001.mp4…, thumbnails/, metadata/,
-   clip_report.txt`. Last line `SUMMARY_JSON {...}` has everything for the final answer.
-4. **Visual check**: look at `metadata/contact_sheets/clip_NNN.jpg` (4 frames each) for framing and
-   caption placement; fix via `PATCH /api/clips/{id}` `{"edit": {...}}` and re-run export if needed.
-5. **Final answer**: clip count, total processing time, folder path, titles + durations.
+## Runtime
 
-`run` = analyze + export without the review step (local titles only).
+The local API is `http://127.0.0.1:8000/api`. The web UI is `http://localhost:3000` when the frontend is running.
 
-## In-app Autopilot (what the user uses directly)
-Dashboard / New Project / Autopilot page: paste a link or file path -> "Make clips". Backend
-`app/autopilot.py` + `/api/autopilot*` spawns `scripts/autoclip.py run` detached (switches to liveclip for
-live streams); runs, logs in `data/autopilot/`. To start a run on the user's behalf, POST
-`/api/autopilot {"source": "<url>"}` so it shows in the UI and survives the Claude session.
+Use the project virtual environment when present:
+- Windows: `backend/.venv/Scripts/python.exe`
+- macOS/Linux: `backend/.venv/bin/python`
 
-## Livestreams that are still running
-`autoclip.py` detects a live stream and switches to live mode automatically; or run directly (background):
-`backend/.venv/Scripts/python.exe -I scripts/liveclip.py "<url>" [--backfill all|none|<minutes>]`
-- Fetches the stream by 2-s segment number (YouTube keeps them from the stream start), in 15-min chunks
-  with 60 s overlap: backfills what already aired, then each new chunk as soon as it has aired. Each chunk
-  is a ClipForge project; clips go into ONE folder per stream, numbered continuously, stream timestamps,
-  `youtu.be/<id>?t=` links. Ends by itself when the stream ends. Rerun the same command to resume.
-- State: `data/live/<video_id>/state.json` (clips list with `clipforge_clip_id`), chunk files alongside.
-- Titles aren't burned into video, so review them anytime without re-rendering:
-  `liveclip.py retitle <video_id> edits.json` with `[{"file": "clip_007.mp4", "title": "...", "hook": "...", "hashtags": [...]}, {"num": 9, "reject": true}]`
+The CLI's `ensure_backend()` reuses a running API or starts it with the current interpreter. On Windows, `scripts/start.ps1` also handles the frontend and first-run setup. The supported Windows setup is `scripts/setup.ps1`; it installs dependencies and may download model files. Do not silently trigger a large installation in a remote sandbox.
 
-## App facts
-- Restart: `scripts\stop.ps1` then `scripts\start.ps1 -NoBrowser` (backend has no autoreload).
-- Refused by design: live-in-progress, DRM, private/members-only, playlists. Diagnose with
-  `POST /api/sources/inspect`; report the specific reason.
-- PowerShell 5.1 corrupts UTF-8 files: edit with Edit/Write tools, keep `.ps1` ASCII.
+## Standard URL workflow
+
+1. Run `<python> -I scripts/autoclip.py analyze "<URL-or-file-path>"`.
+2. Read `data/autoclip/<project_id>/candidates.json`; review the real transcript and candidate timestamps.
+3. Write `data/autoclip/<project_id>/edits.json` using supported edit fields.
+4. Run `<python> -I scripts/autoclip.py export <project_id> --edits "data/autoclip/<project_id>/edits.json"`.
+5. Read `SUMMARY_JSON` and `clip_report.txt`; inspect contact sheets and output files when possible.
+6. Return the actual clip count, titles, durations, output path, processing time, and limitations.
+
+Use automatic style detection unless the user requests a style or the source makes it unambiguous. For livestream handling and detailed QC/editorial rules, follow the skill file.
+
+## Troubleshooting
+
+- Report the actual failed stage and error message.
+- DNS/network failures accessing YouTube or Hugging Face are environment failures unless there is evidence of a code defect.
+- Do not retry an unchanged DNS failure repeatedly.
+- If the API cannot start, inspect its actual log and report the cause.
+- Do not bypass DRM, private/member-only restrictions, or platform access controls.
+- Do not commit media, model weights, caches, virtual environments, credentials, or generated user data.
