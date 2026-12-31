@@ -116,7 +116,7 @@ def ensure_backend() -> None:
     detail = ""
     if os.name != "nt":
         try:
-            detail = "\\nBackend log: " + "\\n".join(backend_log.read_text(encoding="utf-8").splitlines()[-12:])
+            detail = "\nBackend log: " + "\n".join(backend_log.read_text(encoding="utf-8").splitlines()[-12:])
         except OSError:
             pass
     raise SystemExit("Could not start the ClipForge backend." + detail)
